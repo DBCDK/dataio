@@ -4,11 +4,13 @@ import dk.dbc.commons.addi.AddiRecord;
 import dk.dbc.dataio.commons.MarcRecordInfoBuilder;
 import dk.dbc.dataio.commons.types.AddiMetaData;
 import dk.dbc.dataio.commons.types.ChunkItem;
+import dk.dbc.dataio.commons.utils.lang.StringUtil;
 import dk.dbc.dataio.jobstore.types.InvalidEncodingException;
 import dk.dbc.dataio.jobstore.types.InvalidRecordException;
 import dk.dbc.dataio.jobstore.types.MarcRecordInfo;
 import dk.dbc.dataio.jobstore.types.RecordInfo;
 import dk.dbc.dataio.jobstore.types.UnrecoverableDataException;
+import dk.dbc.marc.binding.MarcRecord;
 import dk.dbc.marc.reader.MarcReaderException;
 import dk.dbc.marc.reader.MarcReaderInvalidRecordException;
 import dk.dbc.marc.reader.MarcXchangeV1Reader;
@@ -68,8 +70,7 @@ public class MarcXchangeAddiDataPartitioner extends AddiDataPartitioner {
         if (addiMetaData.diagnostic() == null && addiRecord.getContentData() != null) {
             try {
                 final MarcXchangeV1Reader marcReader = new MarcXchangeV1Reader(getInputStream(addiRecord.getContentData()), getEncoding());
-                final MarcRecordInfoBuilder marcRecordInfoBuilder = new MarcRecordInfoBuilder();
-                final Optional<MarcRecordInfo> marcRecordInfo = marcRecordInfoBuilder.parse(marcReader.read());
+                final Optional<MarcRecordInfo> marcRecordInfo = findTargetRecordInfo(marcReader, addiMetaData.bibliographicRecordId());
                 if (marcRecordInfo.isPresent()) {
                     return Optional.of(marcRecordInfo.get());
                 }
@@ -80,6 +81,43 @@ public class MarcXchangeAddiDataPartitioner extends AddiDataPartitioner {
             }
         }
         return super.getRecordInfo(addiMetaData, addiRecord);
+    }
+
+    /**
+     * Returns the record info of the record whose id equals the given bibliographic record id.
+     * Reads the content one record at a time and stops at the first match, so records after
+     * the match are never parsed. Uses the first record when the id is null or no record
+     * matches it.
+     *
+     * @param marcReader            reader positioned at the start of the ADDI content
+     * @param bibliographicRecordId id of the record the ADDI item is about, or null
+     * @return record info of the matching record, of the first record, or empty if the content holds no records
+     * @throws MarcReaderException if a record read before the match is invalid or not parseable
+     */
+    private Optional<MarcRecordInfo> findTargetRecordInfo(MarcXchangeV1Reader marcReader, String bibliographicRecordId)
+            throws MarcReaderException {
+        final MarcRecordInfoBuilder marcRecordInfoBuilder = new MarcRecordInfoBuilder();
+        final String targetId = bibliographicRecordId != null ? StringUtil.removeWhitespace(bibliographicRecordId) : null;
+        final MarcRecord firstRecord = marcReader.read();
+        if (firstRecord == null) {
+            return Optional.empty();
+        }
+        final Optional<MarcRecordInfo> firstRecordInfo = marcRecordInfoBuilder.parse(firstRecord);
+        if (targetId == null || hasId(firstRecordInfo, targetId)) {
+            return firstRecordInfo;
+        }
+        MarcRecord marcRecord;
+        while ((marcRecord = marcReader.read()) != null) {
+            final Optional<MarcRecordInfo> recordInfo = marcRecordInfoBuilder.parse(marcRecord);
+            if (hasId(recordInfo, targetId)) {
+                return recordInfo;
+            }
+        }
+        return firstRecordInfo;
+    }
+
+    private boolean hasId(Optional<MarcRecordInfo> recordInfo, String id) {
+        return recordInfo.isPresent() && id.equals(recordInfo.get().getId());
     }
 
     private BufferedInputStream getInputStream(byte[] data) {

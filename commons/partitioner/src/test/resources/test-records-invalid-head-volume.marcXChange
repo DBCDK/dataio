@@ -1,0 +1,5 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<collection xmlns='info:lc/xmlns/marcxchange-v1'>
+<record><leader>00000n    2200000   4500</leader><datafield ind1='0' ind2='0' tag='001'><subfield code='a'>44823039</subfield><subfield code='b'>870970</subfield><subfield code='f'>a</subfield></datafield><datafield ind1='0' ind2='0' tag='004'><subfield code='r'>c</subfield><subfield code='a'>h</subfield></datafield><datafield ind1='0' ind2='0' tag='245'><subfield code=' '>Deadpool classic</subfield></datafield></record>
+<record><leader>00000n    2200000   4500</leader><datafield ind1='0' ind2='0' tag='001'><subfield code='a'>45254496</subfield><subfield code='b'>870970</subfield><subfield code='f'>a</subfield></datafield><datafield ind1='0' ind2='0' tag='004'><subfield code='r'>c</subfield><subfield code='a'>b</subfield></datafield><datafield ind1='0' ind2='0' tag='014'><subfield code='a'>44823039</subfield></datafield><datafield ind1='0' ind2='0' tag='245'><subfield code='g'>Vol. 6</subfield></datafield></record>
+</collection>

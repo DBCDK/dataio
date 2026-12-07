@@ -18,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.StringJoiner;
 
 /**
  * Reports the delivery of items whose batches the consumer system has finished with.
@@ -30,11 +31,50 @@ import java.util.List;
  * Finishing with a batch also releases the record it belonged to. A version of that record
  * held back while this one was in flight is staged here, in the transaction that removes the
  * completed batch, so that a record never has two versions staged at once.
+ * <p>
+ * Instances finalizing at once claim batches of different chunks, by taking a transaction
+ * scoped advisory lock on the chunk before the batch row. That only works when every instance
+ * takes the lock. During a rolling deploy from a version that does not, the old instances can
+ * still report items of a chunk a new instance is working on, and the two then wait on each
+ * other in job-store until the deploy is complete.
  */
 public class BatchFinalizer {
     private static final Logger LOGGER = LoggerFactory.getLogger(BatchFinalizer.class);
+    /* Read without taking any lock, in id order. The chunk lock is tried on the candidates
+       outside the CTE, because a lock function in a query the planner may sort afterwards runs
+       for every completed row, and one instance would then claim every chunk in the backlog.
+       Scanning a materialized CTE keeps its order and stops at the outer LIMIT, so the lock
+       function runs only until it succeeds once. A batch with no bookkeeping row has no chunk
+       to claim, and is offered as is so that finalizeBatch can discard it. Batches that missed
+       earlier in the same call are left out, so that a row someone else has locked is passed
+       over instead of claimed again on every attempt. */
+    private static final String CLAIM_COMPLETED_BATCH = """
+            WITH candidates AS MATERIALIZED (
+                SELECT b.id, s.job_id, s.chunk_id
+                FROM batch b LEFT JOIN staged_item s ON s.batch = b.id
+                WHERE b.status = 'COMPLETED' AND b.id <> ALL(CAST(?2 AS integer[]))
+                ORDER BY b.id
+                LIMIT ?1)
+            SELECT id FROM candidates
+            WHERE job_id IS NULL OR pg_try_advisory_xact_lock(job_id, chunk_id::integer)
+            LIMIT 1""";
+    private static final String LOCK_COMPLETED_BATCH =
+            "SELECT * FROM batch WHERE id = ?1 AND status = 'COMPLETED' FOR UPDATE SKIP LOCKED";
+    /* Has to exceed the number of finalizers working at once, or every candidate can belong to
+       a chunk someone else holds while unclaimed chunks wait further down. */
+    private static final int CANDIDATE_WINDOW = 100;
+    /* A claim misses when the claimed batch is gone or locked by the time its row is locked,
+       because another instance committed it in between, or a transaction holding no chunk
+       lock has it, such as a job abort deleting batches. Each miss is retried in a new
+       transaction, which releases the chunk lock the miss took. */
+    private static final int MAX_CLAIM_ATTEMPTS = 5;
+
     private final EntityManagerFactory entityManagerFactory;
     private final DeliveryReporter deliveryReporter;
+
+    private enum Attempt {
+        FINALIZED, NOTHING_COMPLETED, MISSED
+    }
 
     public BatchFinalizer(EntityManagerFactory entityManagerFactory,
                           JobStoreServiceConnector jobStoreServiceConnector, String fqn) {
@@ -45,26 +85,56 @@ public class BatchFinalizer {
     /**
      * Reports the item of the next completed batch in the batch-exchange (if any).
      * <p>
+     * Finalizers running at once claim batches of different chunks, because job-store
+     * serializes delivery reports for items of the same chunk on that chunk's row. Instances
+     * working on the oldest batches would otherwise mostly hold neighbouring items of one chunk
+     * and wait on each other there.
+     * <p>
      * This method runs in its own transactional scope to avoid
      * tearing down any controlling timers.
      *
      * @return true if batch was finalized, false if not.
      */
     public boolean finalizeNextCompletedBatch() {
+        List<Integer> missed = new ArrayList<>();
+        for (int attempt = 0; attempt < MAX_CLAIM_ATTEMPTS; attempt++) {
+            Attempt result = tryFinalizeNextCompletedBatch(missed);
+            if (result != Attempt.MISSED) {
+                return result == Attempt.FINALIZED;
+            }
+        }
+        LOGGER.warn("Gave up claiming a completed batch after {} misses on batches {}, ending this run",
+                MAX_CLAIM_ATTEMPTS, missed);
+        return false;
+    }
+
+    /**
+     * Claims and finalizes the oldest completed batch not among the given ones
+     *
+     * @param missed ids of batches whose claim missed earlier in this call. A batch whose
+     *               claim misses now is added.
+     */
+    private Attempt tryFinalizeNextCompletedBatch(List<Integer> missed) {
         EntityManager entityManager = entityManagerFactory.createEntityManager();
         EntityTransaction transaction = entityManager.getTransaction();
         try {
             transaction.begin();
-            /* The row lock taken by get_completed_batch is what stops two instances finalizing
-               the same batch, and it lasts only as long as the transaction holding it. Claiming
-               the batch outside this transaction would release it again immediately. */
-            Batch batch = findCompletedBatch(entityManager);
+            /* The chunk lock and the batch row lock taken here are what stop two instances
+               working on the same chunk or finalizing the same batch, and both last only as
+               long as the transaction holding them. Claiming the batch outside this
+               transaction would release them again immediately. */
+            Integer batchId = claimCompletedBatch(entityManager, missed);
+            if (batchId == null) {
+                return Attempt.NOTHING_COMPLETED;
+            }
+            Batch batch = lockCompletedBatch(entityManager, batchId);
             if (batch == null) {
-                return false;
+                missed.add(batchId);
+                return Attempt.MISSED;
             }
             finalizeBatch(batch, entityManager);
             transaction.commit();
-            return true;
+            return Attempt.FINALIZED;
         } finally {
             if (transaction.isActive()) {
                 transaction.rollback();
@@ -145,14 +215,45 @@ public class BatchFinalizer {
         LOGGER.info("Staged held item {} as batch {}", held.batchName(), batch);
     }
 
-    private Batch findCompletedBatch(EntityManager entityManager) {
-        @SuppressWarnings("unchecked") List<Batch> batch = entityManager
-                .createNamedQuery(Batch.GET_COMPLETED_BATCH_QUERY_NAME)
+    /**
+     * Takes the chunk lock for the oldest completed batch whose chunk no other transaction
+     * holds, leaving out the given batches
+     *
+     * @return id of the claimed batch, or null if there is none, or if each of the oldest
+     * {@value #CANDIDATE_WINDOW} completed batches belongs to a chunk someone else holds
+     */
+    private Integer claimCompletedBatch(EntityManager entityManager, List<Integer> excluded) {
+        List<?> claimed = entityManager.createNativeQuery(CLAIM_COMPLETED_BATCH)
+                .setParameter(1, CANDIDATE_WINDOW)
+                .setParameter(2, asArrayLiteral(excluded))
+                .getResultList();
+        if (claimed.isEmpty()) {
+            return null;
+        }
+        return ((Number) claimed.get(0)).intValue();
+    }
+
+    private static String asArrayLiteral(List<Integer> ids) {
+        StringJoiner literal = new StringJoiner(",", "{", "}");
+        for (Integer id : ids) {
+            literal.add(id.toString());
+        }
+        return literal.toString();
+    }
+
+    /**
+     * Locks the claimed batch, provided it is still there and still completed
+     *
+     * @return the locked batch, or null if it is gone or another transaction has it locked
+     */
+    private Batch lockCompletedBatch(EntityManager entityManager, int batchId) {
+        List<?> batch = entityManager.createNativeQuery(LOCK_COMPLETED_BATCH, Batch.class)
+                .setParameter(1, batchId)
                 .getResultList();
         if (batch.isEmpty()) {
             return null;
         }
-        return entityManager.merge(batch.get(0));
+        return entityManager.merge((Batch) batch.get(0));
     }
 
     @SuppressWarnings("unchecked")

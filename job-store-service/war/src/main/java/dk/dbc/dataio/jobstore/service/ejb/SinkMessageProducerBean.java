@@ -16,7 +16,9 @@ import jakarta.ejb.Stateless;
 import jakarta.inject.Inject;
 import jakarta.jms.JMSContext;
 import jakarta.jms.JMSException;
+import jakarta.jms.JMSProducer;
 import jakarta.jms.JMSRuntimeException;
+import jakarta.jms.Queue;
 import jakarta.jms.TextMessage;
 import net.jodah.failsafe.Failsafe;
 import net.jodah.failsafe.RetryPolicy;
@@ -73,8 +75,26 @@ public class SinkMessageProducerBean extends AbstractMessageProducer implements 
      * in the order its messages were sent. Sending out of order would let a lower
      * {@code (jobId, chunkId, itemId)} version reach the sink after a higher one.
      * <p>
-     * All messages of a chunk are produced through a single {@link JMSContext}, so that the
-     * enlisted XA session makes either all of them or none of them visible to the sink.
+     * All messages of a chunk are produced in one transacted JMS session and committed together,
+     * so the sink sees either all of them or none of them. A failed attempt leaves nothing on
+     * the queue, and the retry of a failed send starts over in a new session.
+     * <p>
+     * The JMS session is local to the broker and is not part of the caller's JTA transaction,
+     * which is the database transaction that sets the chunk's dependency tracking row to
+     * {@code QUEUED_FOR_DELIVERY}. The two commit in this order:
+     * <ol>
+     *   <li>the JMS session, inside this method, which puts the messages on the queue</li>
+     *   <li>the database transaction, after this method has returned, which records the chunk
+     *       as queued</li>
+     * </ol>
+     * The sink can therefore receive the messages before the database records the chunk as
+     * queued. A rollback of the database transaction does not take the messages back, so the
+     * chunk is sent again later and its items reach the sink twice.
+     * <p>
+     * The queue and the producer are created once per chunk. Each item would otherwise cost
+     * three extra broker round trips, one to look the queue up and two to check the address
+     * and the queue before sending. The check runs on the first send of every chunk, which is
+     * where a queue missing on the broker is auto-created.
      *
      * @param items    items of a single processed chunk, ordered by ascending item ID,
      *                 not empty and each carrying a processing outcome
@@ -89,13 +109,16 @@ public class SinkMessageProducerBean extends AbstractMessageProducer implements 
         verifyDeliverable(items);
         ItemEntity.Key firstItemKey = items.get(0).getKey();
         Failsafe.with(retryPolicy).run(() -> {
-            try (JMSContext context = connectionFactory.createContext()) {
+            try (JMSContext context = connectionFactory.createContext(JMSContext.SESSION_TRANSACTED)) {
                 LOGGER.info("Sending {} items of chunk {}/{} to queue {}",
                         items.size(), firstItemKey.getJobId(), firstItemKey.getChunkId(), job.getSinkQueue());
+                Queue queue = context.createQueue(queueName(job));
+                JMSProducer producer = context.createProducer();
+                producer.setPriority(priority);
                 for (ItemEntity item : items) {
-                    TextMessage message = createItemMessage(context, item, flowStoreReferences, agencyId);
-                    send(context, message, job, priority);
+                    producer.send(queue, createItemMessage(context, item, flowStoreReferences, agencyId));
                 }
+                context.commit();
             } catch (JSONBException | JMSException e) {
                 String errorMessage = String.format(
                         "Exception caught while sending items of processed chunk %d in job %d",

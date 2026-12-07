@@ -1062,9 +1062,24 @@ from a single `ORDER BY item_id ASC` query. This has always been the order
 `Chunk` rather than as a stated contract. Under per-item dispatch the watermark depends on
 that order, so it has to become one.
 
-All item messages of a chunk are produced through one `JMSContext`, so the enlisted XA
-session makes either all of them or none of them visible to the sink. A partially
-dispatched chunk is therefore not a state the sink can observe.
+All item messages of a chunk are produced in one transacted `JMSContext` and committed
+together, so the sink sees either all of them or none of them. A partially dispatched
+chunk is therefore not a state the sink can observe. The session is local to the broker
+and not part of the JTA transaction. It commits inside `SinkMessageProducerBean.send`,
+before the transaction that records the chunk as `QUEUED_FOR_DELIVERY` commits, so a
+dispatch that the database orders after this one finds every message of the chunk
+already on the queue. When that transaction rolls back after the commit, the chunk is
+sent again later and the sink receives its items twice. The watermark does not stop the
+second copies: each carries the same `(jobId, chunkId, itemId)` as the first, so it equals
+or is newer than the record's watermark and is delivered to the target system again, the
+same way as an exact retransmit from [Stale recovery](#stale-recovery). The batch-exchange
+sink is the exception while the first copy is still staged, since it then leaves the item
+to the finalizer instead of staging it again. Job-store records the first outcome only,
+because `addItemDelivered` applies no second delta to an item that already has one.
+
+The queue and the producer are created once per chunk. The client checks a destination,
+and auto-creates the queue when the broker allows it, on the first send through a
+destination object, so the check runs once per chunk rather than once per item.
 
 ### Headers on an item message
 

@@ -40,10 +40,25 @@ public abstract class AbstractMessageProducer {
     }
 
     protected void send(JMSContext context, TextMessage message, JobEntity job, int priority) {
-        String qname = queueNameFromJob.apply(job);
-        Queue queue = context.createQueue(qname.contains("::") ? qname : qname + "::" + qname);
+        Queue queue = context.createQueue(queueName(job));
         JMSProducer producer = context.createProducer();
         producer.setPriority(priority);
         producer.send(queue, message);
+    }
+
+    /**
+     * Gives the fully qualified name of the queue messages for the given job are sent to
+     * <p>
+     * A name without an address part names a queue on an address of the same name.
+     *
+     * @param job job whose queue is wanted
+     * @return queue name in {@code address::queue} form
+     */
+    protected String queueName(JobEntity job) {
+        String qname = queueNameFromJob.apply(job);
+        if (qname.contains("::")) {
+            return qname;
+        }
+        return qname + "::" + qname;
     }
 }

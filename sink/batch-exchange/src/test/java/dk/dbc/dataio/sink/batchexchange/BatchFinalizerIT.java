@@ -32,6 +32,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyShort;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -246,6 +247,59 @@ class BatchFinalizerIT extends IntegrationTest {
         }
     }
 
+    /* job-store serializes reports for items of one chunk on that chunk's row, so a second
+       finalizer reporting from the same chunk would only wait there. */
+    @Test
+    void chunkHeldByAnotherFinalizer_theNextChunkIsFinalizedInstead() throws Exception {
+        executeScriptResource("/completed_batches_two_chunks.sql");
+        EntityManager holder = holdChunk(JOB_ID, 0);
+        try {
+            assertThat("batch of the other chunk was finalized", finalizer().finalizeNextCompletedBatch(), is(true));
+            verify(jobStoreServiceConnector).addItemDelivered(any(), eq(JOB_ID), eq(1), eq((short) 0));
+
+            assertThat("nothing else claimable while the chunk is held",
+                    finalizer().finalizeNextCompletedBatch(), is(false));
+            verify(jobStoreServiceConnector, never()).addItemDelivered(any(), anyInt(), eq(0), anyShort());
+        } finally {
+            release(holder);
+        }
+    }
+
+    @Test
+    void chunkReleased_itsBatchesAreFinalized() throws Exception {
+        executeScriptResource("/completed_batches_two_chunks.sql");
+        EntityManager holder = holdChunk(JOB_ID, 0);
+        try {
+            assertThat("batch of the other chunk was finalized", finalizer().finalizeNextCompletedBatch(), is(true));
+        } finally {
+            release(holder);
+        }
+
+        assertThat("batches of the released chunk finalized", finalizeAll(), is(2));
+
+        verify(jobStoreServiceConnector).addItemDelivered(any(), eq(JOB_ID), eq(0), eq((short) 1));
+        verify(jobStoreServiceConnector).addItemDelivered(any(), eq(JOB_ID), eq(0), eq((short) 2));
+    }
+
+    /* A job abort deletes batches without taking any chunk lock. Claiming the locked batch
+       again on every attempt would end the run with completed batches still waiting. */
+    @Test
+    void batchRowLockedByTransactionHoldingNoChunkLock_theNextBatchIsFinalized() throws Exception {
+        executeScriptResource("/completed_batches_two_chunks.sql");
+        EntityManager holder = entityManagerFactory.createEntityManager();
+        try {
+            holder.getTransaction().begin();
+            holder.createNativeQuery("SELECT id FROM batch WHERE id = 1 FOR UPDATE").getResultList();
+
+            assertThat("a batch was finalized", finalizer().finalizeNextCompletedBatch(), is(true));
+
+            verify(jobStoreServiceConnector).addItemDelivered(any(), eq(JOB_ID), eq(0), eq((short) 2));
+            verify(jobStoreServiceConnector, never()).addItemDelivered(any(), anyInt(), anyInt(), eq((short) 1));
+        } finally {
+            release(holder);
+        }
+    }
+
     @Test
     void isUpTest() {
         ScheduledBatchFinalizer batchFinalizerBean = new MockScheduledBatchFinalizer(Instant.now()
@@ -281,6 +335,26 @@ class BatchFinalizerIT extends IntegrationTest {
                 .filter(result -> result.chunkItem().getId() == itemId)
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("no result reported for item " + jobId + "/" + chunkId + "/" + itemId));
+    }
+
+    private EntityManager holdChunk(int jobId, int chunkId) {
+        EntityManager holder = entityManagerFactory.createEntityManager();
+        holder.getTransaction().begin();
+        holder.createNativeQuery("SELECT pg_advisory_xact_lock(?1, ?2)")
+                .setParameter(1, jobId)
+                .setParameter(2, chunkId)
+                .getSingleResult();
+        return holder;
+    }
+
+    private void release(EntityManager holder) {
+        try {
+            if (holder.getTransaction().isActive()) {
+                holder.getTransaction().rollback();
+            }
+        } finally {
+            holder.close();
+        }
     }
 
     private void holdVersion(int jobId, AddiRecord records) {

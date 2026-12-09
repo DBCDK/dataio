@@ -11,8 +11,10 @@ import dk.dbc.dataio.commons.types.interceptor.Stopwatch;
 import dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus;
 import dk.dbc.dataio.jobstore.distributed.DependencyTracking;
 import dk.dbc.dataio.jobstore.distributed.DependencyTrackingRO;
+import dk.dbc.dataio.jobstore.distributed.StatusChangeEvent;
 import dk.dbc.dataio.jobstore.distributed.TrackingKey;
 import dk.dbc.dataio.jobstore.service.cdi.JobstoreDB;
+import dk.dbc.dataio.jobstore.service.dependencytracking.Acknowledgement;
 import dk.dbc.dataio.jobstore.service.dependencytracking.DependencyTrackingService;
 import dk.dbc.dataio.jobstore.service.dependencytracking.Hazelcast;
 import dk.dbc.dataio.jobstore.service.entity.ChunkEntity;
@@ -377,6 +379,14 @@ public class JobSchedulerBean {
      * only has to catch the exception. Safe against the sweep's uncommitted writes because the two
      * touch disjoint rows, the rescue moving only the {@code READY_*} statuses and this only the
      * {@code QUEUED_*} ones, and because nothing on either dispatch path locks a row it reads.
+     * <p>
+     * The completion call locks the chunk's row first, see
+     * {@link DependencyTrackingRepository#lockRow}. That lock never waits on the sweep that runs
+     * this call. The sweep's transaction holds only the {@code READY_*} rows it has rescued, which
+     * it has moved to {@code SCHEDULED_*}, and the chunks handed here come from its stale query on
+     * the {@code QUEUED_*} statuses, so the row locked here is never one the sweep holds. Were it
+     * one, the call would hang instead of failing, because PostgreSQL cannot see a wait that
+     * passes through an EJB call as a deadlock.
      *
      * @param chunk chunk to re-drive, typed for the phase it has finished
      * @param phase phase the chunk's row already reports finished
@@ -401,8 +411,9 @@ public class JobSchedulerBean {
     @TransactionAttribute(TransactionAttributeType.REQUIRED)
     public void chunkProcessingDone(Chunk chunk) {
         TrackingKey key = new TrackingKey(chunk.getJobId(), (int)chunk.getChunkId());
-        if(dependencyTrackingService.setValidatedStatus(key, READY_FOR_DELIVERY).isEmpty()) {
-            logUnadvanced(key);
+        Acknowledgement<StatusChangeEvent> processed = dependencyTrackingService.acknowledgeProcessing(key);
+        if (processed.outcome().isEmpty()) {
+            logUnadvanced(key, processed.locked().orElse(null));
             return;
         }
         jobSchedulerTransactionsBean.submitToDeliveringIfPossible(key);
@@ -418,10 +429,26 @@ public class JobSchedulerBean {
      * that would take them into delivery has not moved. Nothing further arrives for that chunk,
      * so it waits for the stale sweep, and here is where that becomes true.
      * <p>
-     * Costs one read, on a path that is rare by construction.
+     * In that last case a processing result has arrived for a chunk whose row says it has not been
+     * sent, {@code READY_FOR_PROCESSING} or {@code SCHEDULED_FOR_PROCESSING}. A row in
+     * {@code QUEUED_FOR_PROCESSING} would have been advanced. There are three ways to get there:
+     * <ul>
+     * <li>The dispatch that sent the chunk has not committed yet. This cannot happen here. The
+     *     dispatch moves the row to {@code QUEUED_FOR_PROCESSING} before it sends, so it holds the
+     *     row lock from before the message exists until it commits, and
+     *     {@link DependencyTrackingRepository#lockRow} waits for that commit before the status is
+     *     read.</li>
+     * <li>The dispatch sent the chunk and then rolled back, which put the row back to the status
+     *     it had before.</li>
+     * <li>The stale sweep gave up waiting for the result and moved the row back to
+     *     {@code SCHEDULED_FOR_PROCESSING} to send the chunk again, and this is the result of the
+     *     earlier attempt arriving late.</li>
+     * </ul>
+     *
+     * @param key      chunk that was processed
+     * @param tracking the chunk's row as locked, or null if it had none
      */
-    private void logUnadvanced(TrackingKey key) {
-        DependencyTrackingRO tracking = dependencyTrackingService.get(key);
+    private void logUnadvanced(TrackingKey key, DependencyTrackingRO tracking) {
         if (tracking == null) {
             LOGGER.info("chunkProcessingDone: called with unknown chunk {} - assuming it is already completed",
                     key.toChunkIdentifier());
@@ -478,9 +505,10 @@ public class JobSchedulerBean {
         // advanceGateState then runs in this same transaction, so the delete and the increment
         // commit together. A failure after the delete rolls the row back with the count, and the
         // redelivery that follows finds the chunk still there to be counted.
-        Optional<DependencyTracking> delivered = dependencyTrackingService.acknowledgeDelivery(key);
+        Acknowledgement<DependencyTracking> acknowledgement = dependencyTrackingService.acknowledgeDelivery(key);
+        Optional<DependencyTracking> delivered = acknowledgement.outcome();
         if (delivered.isEmpty()) {
-            logUnacknowledged(key);
+            logUnacknowledged(key, acknowledgement.locked().orElse(null));
             return;
         }
         jobGateBean.advanceGateState(delivered.get());
@@ -493,33 +521,54 @@ public class JobSchedulerBean {
      * Logs why the acknowledgement removed no row, and counts the one case that leaves a chunk
      * stuck.
      * <p>
-     * Three things bring a caller here. A missing row is the ordinary case: the row is this
-     * acknowledgement's once-only token, and a redelivery re-triggers the call for a chunk already
-     * counted. A row the stale sweep has put back for another attempt, which is any status other
-     * than {@code QUEUED_FOR_DELIVERY}, means this report belongs to an attempt that has been
-     * superseded, and the chunk is on its way rather than stuck. Both stay at info.
-     * <p>
-     * A row still in {@code QUEUED_FOR_DELIVERY} is the case worth a warning. The acknowledgement
-     * removes exactly that status, so a delete that matched nothing against a row still holding it
-     * means the sink has reported the chunk delivered and nothing recorded it.
-     * <p>
-     * Costs one read, on a path that is rare by construction.
+     * The status comes from the row as the acknowledgement locked it. The dispatch moves the row to
+     * {@code QUEUED_FOR_DELIVERY} before it sends, so it holds the row lock from before the sink
+     * can have the chunk until it commits, and {@link DependencyTrackingRepository#lockRow} waits
+     * for that commit before the status is read. A dispatch that has not committed yet is therefore
+     * never the reason, and the status is a reliable account of what happened:
+     * <ul>
+     * <li>No row is the ordinary case. The row is this acknowledgement's once-only token, and a
+     *     redelivery calls again for a chunk already counted. Logged at info.</li>
+     * <li>{@code SCHEDULED_FOR_DELIVERY} has two causes that the row cannot tell apart. Usually
+     *     the stale sweep has sent the chunk again, and this report belongs to the attempt it
+     *     superseded, so the chunk is on its way rather than stuck. It is also where a bulk
+     *     dispatch leaves the row when it sends the chunk's items and then rolls back, and the
+     *     chunk is then delivered a second time. The retry count does not separate the two, since
+     *     a resent chunk can be claimed and rolled back too. Logged at info, as the common
+     *     cause.</li>
+     * <li>{@code QUEUED_FOR_DELIVERY} cannot be found here while the delete runs under the lock,
+     *     since the delete removes exactly that status. It would mean the sink has reported the
+     *     chunk delivered and nothing recorded it, so it is counted as stuck.</li>
+     * <li>{@code READY_FOR_DELIVERY} or any processing status means a direct dispatch sent the
+     *     chunk's items and then rolled back. The direct delivery dispatch runs inside the
+     *     processing callback's transaction, so that rollback usually leaves the row in the
+     *     processing half. The chunk is not stuck, since the rescue or the stale sweep sends it
+     *     again, but it is delivered a second time. Logged at warning and not counted.</li>
+     * </ul>
+     *
+     * @param key      chunk that was delivered
+     * @param tracking the chunk's row as locked, or null if it had none
      */
-    private void logUnacknowledged(TrackingKey key) {
-        DependencyTrackingRO tracking = dependencyTrackingService.get(key);
+    private void logUnacknowledged(TrackingKey key, DependencyTrackingRO tracking) {
         if (tracking == null) {
             LOGGER.info("chunkDeliveringDone: called with unknown chunk {} - assuming it is already completed",
                     key.toChunkIdentifier());
             return;
         }
-        if (tracking.getStatus() != ChunkSchedulingStatus.QUEUED_FOR_DELIVERY) {
-            LOGGER.info("chunkDeliveringDone: ignoring chunk {}, sent again since and now in state {}",
+        switch (tracking.getStatus()) {
+            case SCHEDULED_FOR_DELIVERY -> LOGGER.info(
+                    "chunkDeliveringDone: ignoring chunk {} in state {}, sent again since or by a dispatch that rolled back",
                     key.toChunkIdentifier(), tracking.getStatus());
-            return;
+            case QUEUED_FOR_DELIVERY -> {
+                metricRegistry.counter(STUCK_CHUNKS, DEL_TAG).inc();
+                LOGGER.warn("chunkDeliveringDone: chunk {} is delivered and its row is still {}, so it will be sent again",
+                        key.toChunkIdentifier(), tracking.getStatus());
+            }
+            case READY_FOR_PROCESSING, SCHEDULED_FOR_PROCESSING, QUEUED_FOR_PROCESSING, READY_FOR_DELIVERY -> LOGGER.warn(
+                    "chunkDeliveringDone: chunk {} is delivered and its row is back in {}, so a dispatch"
+                            + " sent it and rolled back, and it will be delivered again",
+                    key.toChunkIdentifier(), tracking.getStatus());
         }
-        metricRegistry.counter(STUCK_CHUNKS, DEL_TAG).inc();
-        LOGGER.warn("chunkDeliveringDone: chunk {} is delivered and its row is still {}, so it will be sent again",
-                key.toChunkIdentifier(), tracking.getStatus());
     }
 
     /**

@@ -547,7 +547,9 @@ orders whole jobs and nothing finer: for ordering two versions of one record see
 
 ## Delivery acknowledgement
 
-One statement does the work of the guard and the token together:
+The acknowledgement first locks the chunk's row by key, see
+[Completion callbacks lock the row first](#completion-callbacks-lock-the-row-first). Then one
+statement does the work of the guard and the token together:
 
 ```sql
 DELETE FROM dependencytracking
@@ -556,8 +558,8 @@ RETURNING sinkid, submitter, priority, is_termination, status
 ```
 
 1. A returned row means this caller is the one that acknowledged the chunk. Nothing returned means
-   another caller already did, or the chunk was never in `QUEUED_FOR_DELIVERY`, and the call ends
-   there. Which of the two it was costs one extra probe on that path, and only on that path.
+   another caller already did, or the chunk was not in `QUEUED_FOR_DELIVERY`, and the call ends
+   there. The row as locked says which of the two it was, with no further read.
 2. The caller holding the returned row advances the per-job gate: a data chunk is counted, a
    termination chunk lifts its job's barrier and re-evaluates the jobs queued behind it, opening both
    the termination chunks and the data chunks of later jobs in the scope. See
@@ -572,6 +574,95 @@ impossible: the sink's redelivery finds the row exactly when the count did not h
 Nothing else follows, and there is no fan-out. No other chunk is waiting on this one, because nothing
 records that one chunk waits on another. A chunk held by its gate is released by the re-trigger in
 step 2 or by the sweep, both of which work from the gate columns.
+
+## Completion callbacks lock the row first
+
+### The race
+
+A dispatch updates the row, sends the JMS message, and then commits. The send is not part of the
+database transaction, so the consumer can receive the message and reply before that commit:
+
+1. The dispatch moves the row from `SCHEDULED_FOR_DELIVERY` to `QUEUED_FOR_DELIVERY` and sends the
+   chunk's items. The update is not committed yet.
+2. The sink delivers the chunk and reports back. The callback runs
+   `DELETE ... WHERE status = 'QUEUED_FOR_DELIVERY'`.
+3. The dispatch commits `QUEUED_FOR_DELIVERY`.
+
+Under READ COMMITTED the delete in step 2 checks its `WHERE` clause against the last committed
+version of the row, which is still `SCHEDULED_FOR_DELIVERY`. It does not match, so the delete skips
+the row without waiting for the dispatch. Step 3 then commits a status that no callback will ever
+remove, and the chunk waits for the stale sweep. The processing side has the same race with
+`QUEUED_FOR_PROCESSING` and the update to `READY_FOR_DELIVERY`.
+
+### The fix
+
+Both callbacks first run `DependencyTrackingRepository.lockRow`:
+
+```sql
+SELECT ... FROM dependencytracking WHERE jobid = ? AND chunkid = ? FOR UPDATE
+```
+
+This filters on the key only, so it waits for the dispatch whatever status the row holds. When the
+dispatch commits or rolls back, the lock is granted, and the callback's next statement reads a fresh
+snapshot that includes the outcome. The delete or update then matches or misses for the right
+reason, and the locked row tells the caller which status it found.
+
+The lock must be its own statement. A single statement such as
+`WITH l AS (SELECT ... FOR UPDATE) DELETE ...` waits for the lock but keeps the snapshot it started
+with, so it still sees the old status and skips the row.
+
+Every writer locks the row it updates, the dispatch included: its `UPDATE` to `QUEUED_*` holds the
+row lock until it commits, and that lock is what the callback waits for. What only the callbacks add
+is the separate `lockRow` statement in front of their status-qualified statement. The dispatch
+claims and the stale sweep's rescues go straight to their `UPDATE ... WHERE status = ...`. If
+another transaction holds the row and its committed status does not match, they skip it, which is
+right for them: a row another caller is in the middle of claiming is not theirs to claim.
+
+### What waits, and for how long
+
+`lockRow` adds a wait only where the status-qualified statement alone would have skipped the row,
+that is where the row's committed status does not match. Where it matches, the `UPDATE` or
+`DELETE` waits for the other transaction anyway.
+
+A callback that races nothing finds the row committed. The lock costs one primary-key lookup.
+
+A callback that races its own dispatch waits for that one chunk's dispatch transaction. Every
+dispatch path claims the row and sends in one short transaction per chunk.
+
+The stale sweep holds the `READY_*` rows it rescues until its transaction commits. A `READY_*` row
+has not been sent in its current attempt, so no reply for that attempt can exist. A callback for
+one of those rows is therefore a late reply to an earlier attempt, and it now waits for the sweep
+to commit instead of skipping the row at once. The gate sweep holds a scope's rows only for that
+scope's own short transaction, and a callback for a gated chunk would wait for it even without
+`lockRow`, since gates do not change status. No `lock_timeout` is set. `lockRow` is `@Timed`, so
+waits show in its metrics.
+
+The lock waits only for a row another transaction has updated. A row inserted by an uncommitted
+transaction is invisible, so the callback finds no row and returns at once. Every chunk row is
+inserted in a `REQUIRES_NEW` transaction that commits before the chunk is dispatched, so a callback
+never meets such a row.
+
+### Lock order
+
+The callback transaction holds no lock when it reaches `lockRow`. The chunk and item writes before
+it run in `REQUIRES_NEW` transactions that have already committed, and the rest only reads. A
+dispatch takes no further lock after its claim, so the two cannot deadlock on each other.
+
+After `lockRow` the delivery callback goes on to take the job row and the advisory lock. That is the
+reverse of the order under [Locking](#locking), but it happens only when the locked row is in
+`QUEUED_FOR_DELIVERY`, and no dispatch path puts a row with a closed gate there. Every gate write
+under the advisory lock matches `NOT gate_open`, so the rows the two sides lock never overlap. The
+processing callback takes neither the job row nor the advisory lock.
+
+The stale sweep runs a completion call in a nested `REQUIRES_NEW` transaction through
+`JobSchedulerBean.advanceCompletedChunk`. The sweep holds only the `READY_*` rows it has rescued,
+and the chunks it hands to the nested call come from its stale query on the `QUEUED_*` statuses, so
+the nested `lockRow` never asks for a row the sweep holds. If it did, the call would hang rather than
+fail, because PostgreSQL cannot see a wait through an EJB call as a deadlock.
+
+What the lock does not cover: a dispatch that sends and then rolls back has still put the chunk on
+the queue, and the chunk is processed or delivered a second time. Closing that needs the JMS send to
+take part in the database transaction.
 
 ## Multi-instance safety
 
@@ -610,7 +701,7 @@ successor at all, sit in the retry statement's own `WHERE` clause rather than in
 - **Recovery tasks** live in `AdminBean` (`rs` package):
   - `updateStaleChunks()` (every minute) re-drives chunks left behind by crashes or lost JMS messages. Entries stale in `READY_FOR_PROCESSING` for more than 10 minutes are pushed to `SCHEDULED_FOR_PROCESSING` and entries stale in `READY_FOR_DELIVERY` for more than 5 minutes to `SCHEDULED_FOR_DELIVERY`, both with a validated status change so a chunk that moved on between the query and the write is left alone; entries stale in `QUEUED_FOR_DELIVERY` beyond 1 hour, and in `QUEUED_FOR_PROCESSING` beyond `PROCESSOR_TIMEOUT` (default `PT1H`), are dealt with in two steps. A chunk whose phase has already finished, which the chunk row's own state answers, has its completion call run again rather than being resent: `chunkProcessingDone` or `chunkDeliveringDone`, both idempotent and neither sending anything outside job-store, so this is attempted on every sweep with no limit. Each runs in its own transaction through `JobSchedulerBean.advanceCompletedChunk`, so a chunk that throws is logged at error and costs only itself rather than rolling back the sweep that would otherwise never complete again. Only a chunk whose work really is outstanding is resent, up to `CHUNK_RESEND_LIMIT` times per phase (default `3`), the count being cleared as the chunk enters the delivery half so that what processing spent is not charged to delivery, which bounds the duplicate traffic a resend puts on a processor or a sink that is down. A retry sets `lastmodified`, so a chunk becomes stale again only once that is older than the phase's timeout and the retries are already a timeout apart. A chunk that has used them all is logged at error once and counted in `dataio_chunks_retries_exhausted`: no sweep will touch it again, so its job cannot complete without an operator retransmitting it. It also maintains the per-sink stale-chunk metric. Reachable on demand at `POST dependency/stale_sweep`, which runs this and `sweepSinksWithParkedChunks` together, since an operator with a stranded chunk wants both. Each sweep's dispatch is asynchronous and runs in its own transaction, so a chunk the call rescues is sent shortly after it returns rather than during it.
 
-    A chunk that gets stuck is also reported where that happens. `chunkProcessingDone` and `chunkDeliveringDone` both re-read the row when their status change matches nothing, and tell a duplicate apart from a chunk left behind: a row that is gone or already past the phase is an acknowledgement of something the instance knew, and a row still waiting for the phase that has just completed is a chunk nothing will move on. The second is logged at warning with the status the row holds and counted in `dataio_stuck_chunks`, tagged `state=processing` or `state=delivering`.
+    A chunk that gets stuck is also reported where that happens. `chunkProcessingDone` and `chunkDeliveringDone` both classify the row as `lockRow` found it when their status change matches nothing. A dispatch in flight has committed or rolled back by then, so the status is final. On the processing side, a row that is gone or already in the delivery half is a duplicate, logged at info, and a row still in the processing half is a chunk nothing will move on. A row in the processing half is either a dispatch that sent the chunk and rolled back, or a late result from an attempt the stale sweep has superseded. On the delivery side, a row that is gone is a duplicate, logged at info. A row in `SCHEDULED_FOR_DELIVERY` usually belongs to an attempt the stale sweep has superseded, but it is also what a bulk dispatch leaves when it sends the chunk and then rolls back, and the row cannot tell the two apart, so it is logged at info as the common cause. A row in `QUEUED_FOR_DELIVERY` cannot be found there while the delete runs under the lock. A row in `READY_FOR_DELIVERY` or the processing half means a direct dispatch sent the chunk and then rolled back, so the chunk will be delivered twice. That rollback usually returns the row to the processing half, since the direct delivery dispatch runs inside the processing callback's transaction. The rescue or the stale sweep sends the chunk again, so it is logged at warning and not counted. The cases that leave a chunk behind, a row still in the processing half on the processing side and a row still in `QUEUED_FOR_DELIVERY` on the delivery side, are logged at warning with the status the row holds and counted in `dataio_stuck_chunks`, tagged `state=processing` or `state=delivering`.
 
     The two `READY_*` windows differ on purpose. A chunk holds either status for the length of one dispatch attempt and no longer, and the bulk submitters read only the `SCHEDULED_*` statuses, so this sweep is the only thing watching. Five minutes on the delivery side covers a real round trip to a sink. The processing side's attempt is an EJB asynchronous invocation fired as the chunk's row commits, so it is milliseconds in health, and its window is set by the opposite risk: a large partitioning burst queues those invocations, and a sweep firing while they drain hands the same chunks to the bulk submitter and leaves every queued invocation to find its chunk already claimed.
   - `recheckBlocks()` (hourly) drops the rows of jobs that are gone or already completed, lifting the barrier of each so the jobs queued behind it are released, and recounts the sink status map, counting what it had to correct in `dataio_sink_status_counter_drift`. It then sweeps the gate: it lifts the barrier of any job left with one and no `is_termination` row, and opens any gate closed with no earlier unlifted barrier, requiring for a termination chunk that its own job's data chunks are delivered.
@@ -646,7 +737,7 @@ sink would let the ordered indexes serve it and is what to reach for if the scan
 |---|---|
 | `distributed-objects/src/main/java/.../DependencyTracking.java` | Snapshot of one row |
 | `distributed-objects/src/main/java/.../ChunkSchedulingStatus.java` | Status enum with valid transitions and capacity limits |
-| `war/src/main/java/.../ejb/DependencyTrackingRepository.java` | Every statement against the table: insert, status change, delete, the ordered processing query |
+| `war/src/main/java/.../ejb/DependencyTrackingRepository.java` | Every statement against the table: insert, status change, delete, the completion callbacks' row lock, the ordered processing query |
 | `war/src/main/java/.../dependencytracking/DependencyTrackingService.java` | Facade over the repository, and the `SINK_STATUS` counters |
 | `war/src/main/java/.../dependencytracking/Hazelcast.java` | Cluster membership helpers, and the two remaining structures |
 | `war/src/main/java/.../ejb/JobSchedulerBean.java` | Primary caller; owns the scheduling logic |

@@ -573,7 +573,7 @@ public class JobGateIT extends AbstractJobStoreIT {
         try {
             DependencyTrackingService firstService = newDependencyTrackingService(firstEm);
             firstEm.getTransaction().begin();
-            Optional<DependencyTracking> firstRemoval = firstService.acknowledgeDelivery(dataChunk);
+            Optional<DependencyTracking> firstRemoval = firstService.acknowledgeDelivery(dataChunk).outcome();
             assertThat("the first caller removed the row", firstRemoval.isPresent(), is(true));
 
             Future<?> second = executor.submit(() -> runInTransaction(secondEm,
@@ -597,6 +597,50 @@ public class JobGateIT extends AbstractJobStoreIT {
         assertThat("counted once", dataChunksDelivered(job.getId()), is(1));
         assertThat("gate closed while chunk 1 is outstanding",
                 gateOpen(new TrackingKey(job.getId(), 2)), is(false));
+    }
+
+    /**
+     * A termination chunk acknowledged before the transaction that dispatched it has committed.
+     * <p>
+     * The JMS send reaches the sink ahead of the database commit, so a fast sink can acknowledge a
+     * chunk whose row still reads {@code READY_FOR_DELIVERY} to everyone but the dispatcher. A
+     * status-qualified delete alone skips that row without waiting, and the dispatch then commits
+     * {@code QUEUED_FOR_DELIVERY} with no acknowledgement left to remove it, leaving the barrier
+     * standing. The acknowledgement has to wait for the dispatch and then remove the row it
+     * committed.
+     */
+    @org.junit.Test
+    public void terminationChunkAcknowledgedBeforeItsDispatchCommits_liftsTheBarrier() throws Exception {
+        JobEntity job = newPersistedTerminationJob(SUBMITTER, 0);
+        markJobAsPartitioned(job);
+        TrackingKey terminationChunk = new TrackingKey(job.getId(), 0);
+
+        EntityManager dispatchEm = entityManager.getEntityManagerFactory().createEntityManager();
+        EntityManager acknowledgementEm = entityManager.getEntityManagerFactory().createEntityManager();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            dispatchEm.getTransaction().begin();
+            assertThat("the dispatch claimed the chunk", newDependencyTrackingService(dispatchEm)
+                    .setValidatedStatus(terminationChunk, ChunkSchedulingStatus.QUEUED_FOR_DELIVERY)
+                    .isPresent(), is(true));
+
+            Future<?> acknowledgement = executor.submit(() -> runInTransaction(acknowledgementEm,
+                    acknowledge(newDependencyTrackingService(acknowledgementEm), acknowledgementEm, job.getId(), 0)));
+
+            awaitRowLockWaiters(1);
+            assertThat("the acknowledgement waits for the dispatch", acknowledgement.isDone(), is(false));
+
+            dispatchEm.getTransaction().commit();
+            acknowledgement.get(30, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(30, TimeUnit.SECONDS);
+            rollbackAndClose(dispatchEm);
+            rollbackAndClose(acknowledgementEm);
+        }
+
+        assertThat("the row is removed", isTermination(terminationChunk), is(nullValue()));
+        assertThat("barrier lifted", terminationBarrierLifted(job.getId()), is(true));
     }
 
     /**

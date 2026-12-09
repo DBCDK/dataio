@@ -323,18 +323,47 @@ public class DependencyTrackingService {
     /**
      * Removes a delivered chunk's row and hands it to the caller that removed it.
      * <p>
-     * The returned row is the once-only token for that chunk's delivery, so the caller that gets it
+     * The removed row is the once-only token for that chunk's delivery, so the caller that gets it
      * is the one that counts the chunk against its job's gate. See
      * {@link DependencyTrackingRepository#delete(TrackingKey, ChunkSchedulingStatus)}.
+     * <p>
+     * Locks the row before the delete, which makes an acknowledgement that overtakes its own
+     * dispatch wait for that dispatch to commit and then remove the row it committed. See
+     * {@link DependencyTrackingRepository#lockRow}.
      *
      * @param key chunk whose delivery has been acknowledged
-     * @return the removed row, or empty if the chunk was not out for delivery or another caller
-     * acknowledged it first
+     * @return the removed row as outcome, empty if the chunk was not out for delivery or another
+     * caller acknowledged it first, together with the row as found
      */
-    public Optional<DependencyTracking> acknowledgeDelivery(TrackingKey key) {
+    public Acknowledgement<DependencyTracking> acknowledgeDelivery(TrackingKey key) {
+        Optional<DependencyTracking> locked = repository.lockRow(key);
+        if (locked.isEmpty()) {
+            return new Acknowledgement<>(Optional.empty(), locked);
+        }
         Optional<DependencyTracking> removed = repository.delete(key, ChunkSchedulingStatus.QUEUED_FOR_DELIVERY);
         removed.ifPresent(this::countRemovedChunk);
-        return removed;
+        return new Acknowledgement<>(removed, locked);
+    }
+
+    /**
+     * Moves a processed chunk's row to {@code READY_FOR_DELIVERY}.
+     * <p>
+     * Locks the row before the validated status change, which makes a processing result that
+     * overtakes its own dispatch wait for that dispatch to commit and then advance the status it
+     * committed. See {@link DependencyTrackingRepository#lockRow}. Only the completion callback
+     * waits like this. The dispatch claims and the stale sweep's rescues use
+     * {@link #setValidatedStatus} and skip a row another caller holds, as they should.
+     *
+     * @param key chunk whose processing has completed
+     * @return the status change as outcome, empty if the chunk was not out for processing, together
+     * with the row as found
+     */
+    public Acknowledgement<StatusChangeEvent> acknowledgeProcessing(TrackingKey key) {
+        Optional<DependencyTracking> locked = repository.lockRow(key);
+        if (locked.isEmpty()) {
+            return new Acknowledgement<>(Optional.empty(), locked);
+        }
+        return new Acknowledgement<>(setValidatedStatus(key, ChunkSchedulingStatus.READY_FOR_DELIVERY), locked);
     }
 
     /**

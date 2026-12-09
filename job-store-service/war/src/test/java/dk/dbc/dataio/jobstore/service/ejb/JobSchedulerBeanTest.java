@@ -2,8 +2,14 @@ package dk.dbc.dataio.jobstore.service.ejb;
 
 import dk.dbc.dataio.commons.types.Chunk;
 import dk.dbc.dataio.commons.types.SinkContent;
+import dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus;
+import dk.dbc.dataio.jobstore.distributed.DependencyTracking;
 import dk.dbc.dataio.jobstore.distributed.TrackingKey;
+import dk.dbc.dataio.jobstore.service.dependencytracking.Acknowledgement;
 import dk.dbc.dataio.jobstore.service.dependencytracking.DependencyTrackingService;
+import org.eclipse.microprofile.metrics.Counter;
+import org.eclipse.microprofile.metrics.MetricRegistry;
+import org.eclipse.microprofile.metrics.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -12,7 +18,11 @@ import java.util.Optional;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -78,12 +88,72 @@ class JobSchedulerBeanTest {
         TrackingKey key = new TrackingKey(JOB_ID, CHUNK_ID);
         DependencyTrackingService dependencyTrackingService = mock(DependencyTrackingService.class);
         JobGateBean jobGateBean = mock(JobGateBean.class);
-        when(dependencyTrackingService.acknowledgeDelivery(key)).thenReturn(Optional.empty());
+        when(dependencyTrackingService.acknowledgeDelivery(key))
+                .thenReturn(new Acknowledgement<>(Optional.empty(), Optional.empty()));
         JobSchedulerBean jobSchedulerBean = new JobSchedulerBean(null, null, null, null,
                 dependencyTrackingService, jobGateBean, null);
 
         jobSchedulerBean.chunkDeliveringDone(new Chunk(JOB_ID, CHUNK_ID, Chunk.Type.DELIVERED));
 
         verifyNoInteractions(jobGateBean);
+    }
+
+    /**
+     * A delivery report for a chunk whose row is back in {@code READY_FOR_DELIVERY} means a
+     * dispatch sent the chunk's items and then rolled back. The rescue sends the chunk again, so
+     * it is delivered twice but is not stuck.
+     */
+    @Test
+    void chunkDeliveringDone_rowBackInReadyForDelivery_countsNothing() {
+        Counter stuckChunks = deliverWithRowFoundIn(ChunkSchedulingStatus.READY_FOR_DELIVERY);
+
+        verify(stuckChunks, never()).inc();
+    }
+
+    /**
+     * On the direct path the delivery dispatch runs inside the processing callback's transaction,
+     * so a rollback after the send leaves the row in the processing half rather than in
+     * {@code READY_FOR_DELIVERY}. The stale sweep advances the chunk and sends it again, so it is
+     * not stuck either.
+     */
+    @Test
+    void chunkDeliveringDone_rowBackInQueuedForProcessing_countsNothing() {
+        Counter stuckChunks = deliverWithRowFoundIn(ChunkSchedulingStatus.QUEUED_FOR_PROCESSING);
+
+        verify(stuckChunks, never()).inc();
+    }
+
+    /**
+     * A row the stale sweep has sent again belongs to a newer attempt, and the chunk is on its way.
+     */
+    @Test
+    void chunkDeliveringDone_rowSentAgainSince_countsNothing() {
+        Counter stuckChunks = deliverWithRowFoundIn(ChunkSchedulingStatus.SCHEDULED_FOR_DELIVERY);
+
+        verify(stuckChunks, never()).inc();
+    }
+
+    /**
+     * Acknowledges a delivery whose delete removed nothing, against a row the lock found in the
+     * given status.
+     *
+     * @return the stuck chunk counter, for the caller to verify
+     */
+    private Counter deliverWithRowFoundIn(ChunkSchedulingStatus status) {
+        TrackingKey key = new TrackingKey(JOB_ID, CHUNK_ID);
+        DependencyTrackingService dependencyTrackingService = mock(DependencyTrackingService.class);
+        when(dependencyTrackingService.acknowledgeDelivery(key)).thenReturn(new Acknowledgement<>(
+                Optional.empty(), Optional.of(new DependencyTracking(key, SINK_ID, SUBMITTER).setStatus(status))));
+        JobGateBean jobGateBean = mock(JobGateBean.class);
+        JobSchedulerBean jobSchedulerBean = new JobSchedulerBean(null, null, null, null,
+                dependencyTrackingService, jobGateBean, null);
+        Counter stuckChunks = mock(Counter.class);
+        jobSchedulerBean.metricRegistry = mock(MetricRegistry.class);
+        when(jobSchedulerBean.metricRegistry.counter(anyString(), any(Tag[].class))).thenReturn(stuckChunks);
+
+        jobSchedulerBean.chunkDeliveringDone(new Chunk(JOB_ID, CHUNK_ID, Chunk.Type.DELIVERED));
+
+        verifyNoInteractions(jobGateBean);
+        return stuckChunks;
     }
 }

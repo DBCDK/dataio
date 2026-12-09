@@ -4,6 +4,8 @@ import dk.dbc.dataio.commons.types.Chunk;
 import dk.dbc.dataio.commons.types.SinkContent;
 import dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus;
 import dk.dbc.dataio.jobstore.distributed.DependencyTracking;
+import dk.dbc.dataio.jobstore.distributed.DependencyTrackingRO;
+import dk.dbc.dataio.jobstore.distributed.StatusChangeEvent;
 import dk.dbc.dataio.jobstore.distributed.TrackingKey;
 import dk.dbc.dataio.jobstore.service.dependencytracking.Acknowledgement;
 import dk.dbc.dataio.jobstore.service.dependencytracking.DependencyTrackingService;
@@ -20,6 +22,7 @@ import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -74,6 +77,34 @@ class JobSchedulerBeanTest {
 
         assertThat(withTermination, is(List.of(SinkContent.SinkType.MARCCONV,
                 SinkContent.SinkType.PERIODIC_JOBS, SinkContent.SinkType.TICKLE)));
+    }
+
+    /**
+     * A chunk that moved on between the query and the write was not rescued, so only the moves the
+     * validated status change made are counted.
+     */
+    @Test
+    void rescueChunksLeftReady_countsOnlyTheChunksActuallyMoved() {
+        DependencyTrackingService dependencyTrackingService = mock(DependencyTrackingService.class);
+        DependencyTrackingRO moved = ready(50, 0, ChunkSchedulingStatus.READY_FOR_DELIVERY);
+        DependencyTrackingRO movedOn = ready(50, 1, ChunkSchedulingStatus.READY_FOR_DELIVERY);
+        DependencyTrackingRO processing = ready(51, 0, ChunkSchedulingStatus.READY_FOR_PROCESSING);
+        when(dependencyTrackingService.getStaleDependencies(eq(ChunkSchedulingStatus.READY_FOR_DELIVERY), any()))
+                .thenReturn(List.of(moved, movedOn));
+        when(dependencyTrackingService.getStaleDependencies(eq(ChunkSchedulingStatus.READY_FOR_PROCESSING), any()))
+                .thenReturn(List.of(processing));
+        when(dependencyTrackingService.setValidatedStatus(moved.getKey(), ChunkSchedulingStatus.SCHEDULED_FOR_DELIVERY))
+                .thenReturn(Optional.of(mock(StatusChangeEvent.class)));
+        when(dependencyTrackingService.setValidatedStatus(movedOn.getKey(), ChunkSchedulingStatus.SCHEDULED_FOR_DELIVERY))
+                .thenReturn(Optional.empty());
+        when(dependencyTrackingService.setValidatedStatus(processing.getKey(), ChunkSchedulingStatus.SCHEDULED_FOR_PROCESSING))
+                .thenReturn(Optional.of(mock(StatusChangeEvent.class)));
+        JobSchedulerBean jobSchedulerBean = new JobSchedulerBean(null, null, null, null,
+                dependencyTrackingService, null, null);
+
+        JobSchedulerBean.RescueCounts rescued = jobSchedulerBean.rescueChunksLeftReady();
+
+        assertThat(rescued, is(new JobSchedulerBean.RescueCounts(1, 1)));
     }
 
     /**
@@ -155,5 +186,9 @@ class JobSchedulerBeanTest {
 
         verifyNoInteractions(jobGateBean);
         return stuckChunks;
+    }
+
+    private static DependencyTrackingRO ready(int jobId, int chunkId, ChunkSchedulingStatus status) {
+        return new DependencyTracking(new TrackingKey(jobId, chunkId), SINK_ID, SUBMITTER).setStatus(status);
     }
 }

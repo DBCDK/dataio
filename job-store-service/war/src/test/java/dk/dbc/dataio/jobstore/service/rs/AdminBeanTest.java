@@ -1,5 +1,8 @@
 package dk.dbc.dataio.jobstore.service.rs;
 
+import com.hazelcast.cluster.Cluster;
+import com.hazelcast.cluster.Member;
+import com.hazelcast.core.HazelcastInstance;
 import dk.dbc.dataio.commons.types.Chunk;
 import dk.dbc.dataio.commons.types.Sink;
 import dk.dbc.dataio.commons.types.SinkContent;
@@ -9,6 +12,7 @@ import dk.dbc.dataio.jobstore.distributed.DependencyTrackingRO;
 import dk.dbc.dataio.jobstore.distributed.StatusChangeEvent;
 import dk.dbc.dataio.jobstore.distributed.TrackingKey;
 import dk.dbc.dataio.jobstore.service.dependencytracking.DependencyTrackingService;
+import dk.dbc.dataio.jobstore.service.dependencytracking.Hazelcast;
 import dk.dbc.dataio.jobstore.service.ejb.JobGateBean;
 import dk.dbc.dataio.jobstore.service.ejb.JobSchedulerBean;
 import dk.dbc.dataio.jobstore.service.ejb.PgJobStoreRepository;
@@ -21,6 +25,7 @@ import dk.dbc.dataio.jobstore.types.StateChange;
 import jakarta.persistence.EntityManager;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -32,14 +37,11 @@ import java.util.Set;
 
 import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.QUEUED_FOR_DELIVERY;
 import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.QUEUED_FOR_PROCESSING;
-import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.READY_FOR_DELIVERY;
-import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.READY_FOR_PROCESSING;
-import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.SCHEDULED_FOR_DELIVERY;
-import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.SCHEDULED_FOR_PROCESSING;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -172,6 +174,19 @@ public class AdminBeanTest {
         Assertions.assertEquals(1, afterRecovery);
     }
 
+    /**
+     * Makes {@code Hazelcast.isSlave} answer false, which the sweep's guard needs to run at all.
+     */
+    private static void makeThisNodeMaster() {
+        Member localMember = mock(Member.class);
+        when(localMember.localMember()).thenReturn(true);
+        Cluster cluster = mock(Cluster.class);
+        when(cluster.getMembers()).thenReturn(Set.of(localMember));
+        HazelcastInstance hazelcastInstance = mock(HazelcastInstance.class);
+        when(hazelcastInstance.getCluster()).thenReturn(cluster);
+        Hazelcast.testInstance(hazelcastInstance);
+    }
+
     private static DependencyTrackingRO stale(int jobId, int chunkId, int retries) {
         return new DependencyTracking(new TrackingKey(jobId, chunkId), 2, 0).withRetries(retries);
     }
@@ -268,32 +283,38 @@ public class AdminBeanTest {
         verify(adminBean.sweepMetrics).countRepairs(Repair.PHASE_ADVANCED, 1);
     }
 
-    /**
-     * A chunk that moved on between the query and the write was not rescued by the sweep, so only
-     * the moves the validated status change made are counted.
-     */
     @Test
-    void rescueChunksLeftReady_countsOnlyTheChunksActuallyMoved() {
+    void rescueChunksLeftReady_countsWhatTheRescueMovedOnEachSide() {
         TestAdminBean adminBean = new TestAdminBean();
-        adminBean.dependencyTrackingService = mock(DependencyTrackingService.class);
-        DependencyTrackingRO moved = stale(50, 0, READY_FOR_DELIVERY, 0);
-        DependencyTrackingRO movedOn = stale(50, 1, READY_FOR_DELIVERY, 0);
-        DependencyTrackingRO processing = stale(51, 0, READY_FOR_PROCESSING, 0);
-        when(adminBean.dependencyTrackingService.getStaleDependencies(eq(READY_FOR_DELIVERY), any()))
-                .thenReturn(List.of(moved, movedOn));
-        when(adminBean.dependencyTrackingService.getStaleDependencies(eq(READY_FOR_PROCESSING), any()))
-                .thenReturn(List.of(processing));
-        when(adminBean.dependencyTrackingService.setValidatedStatus(moved.getKey(), SCHEDULED_FOR_DELIVERY))
-                .thenReturn(Optional.of(mock(StatusChangeEvent.class)));
-        when(adminBean.dependencyTrackingService.setValidatedStatus(movedOn.getKey(), SCHEDULED_FOR_DELIVERY))
-                .thenReturn(Optional.empty());
-        when(adminBean.dependencyTrackingService.setValidatedStatus(processing.getKey(), SCHEDULED_FOR_PROCESSING))
-                .thenReturn(Optional.of(mock(StatusChangeEvent.class)));
+        adminBean.jobSchedulerBean = mock(JobSchedulerBean.class);
+        when(adminBean.jobSchedulerBean.rescueChunksLeftReady()).thenReturn(new JobSchedulerBean.RescueCounts(1, 2));
 
         adminBean.rescueChunksLeftReady();
 
         verify(adminBean.sweepMetrics).countRepairs(Repair.READY_RESCUED_DELIVERY, 1);
-        verify(adminBean.sweepMetrics).countRepairs(Repair.READY_RESCUED_PROCESSING, 1);
+        verify(adminBean.sweepMetrics).countRepairs(Repair.READY_RESCUED_PROCESSING, 2);
+    }
+
+    /**
+     * Runs the rescue before the stale query, so the query sees rescued rows as
+     * {@code SCHEDULED_*} and the rescue has committed before any nested completion call starts.
+     */
+    @Test
+    void updateStaleChunks_rescuesBeforeReadingTheStaleChunks() {
+        TestAdminBean adminBean = new TestAdminBean();
+        adminBean.dependencyTrackingService = mock(DependencyTrackingService.class);
+        adminBean.jobSchedulerBean = mock(JobSchedulerBean.class);
+        when(adminBean.jobSchedulerBean.rescueChunksLeftReady()).thenReturn(new JobSchedulerBean.RescueCounts(0, 0));
+        makeThisNodeMaster();
+        try {
+            adminBean.updateStaleChunks();
+        } finally {
+            Hazelcast.testInstance(null);
+        }
+
+        InOrder inOrder = inOrder(adminBean.jobSchedulerBean, adminBean.dependencyTrackingService);
+        inOrder.verify(adminBean.jobSchedulerBean).rescueChunksLeftReady();
+        inOrder.verify(adminBean.dependencyTrackingService).getStaleDependencies(eq(QUEUED_FOR_DELIVERY), any());
     }
 
     @Test

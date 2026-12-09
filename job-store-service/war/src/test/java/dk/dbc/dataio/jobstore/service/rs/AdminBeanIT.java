@@ -10,7 +10,7 @@ import dk.dbc.dataio.jobstore.distributed.TrackingKey;
 import dk.dbc.dataio.jobstore.service.AbstractJobStoreIT;
 import dk.dbc.dataio.jobstore.service.dependencytracking.DependencyTrackingService;
 import dk.dbc.dataio.jobstore.service.ejb.DependencyTrackingRepository;
-import dk.dbc.dataio.jobstore.service.ejb.SweepMetrics;
+import dk.dbc.dataio.jobstore.service.ejb.JobSchedulerBean;
 import dk.dbc.dataio.jobstore.service.entity.ChunkEntity;
 import dk.dbc.dataio.jobstore.service.entity.JobEntity;
 
@@ -30,7 +30,6 @@ import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.SCHEDULED
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
-import static org.mockito.Mockito.mock;
 
 /**
  * The recovery sweep that re-drives a chunk whose dispatch attempt was fired and never arrived.
@@ -55,7 +54,7 @@ public class AdminBeanIT extends AbstractJobStoreIT {
         JobEntity job = newPersistedJob();
         TrackingKey stranded = seed(job, 0, READY_FOR_PROCESSING, Instant.now().minus(Duration.ofMinutes(11)));
 
-        persistenceContext.run(() -> newAdminBean(newDependencyTrackingService()).rescueChunksLeftReady());
+        persistenceContext.run(() -> newJobSchedulerBean(newDependencyTrackingService()).rescueChunksLeftReady());
 
         assertThat("handed to the bulk submitter", statusOf(stranded), is(SCHEDULED_FOR_PROCESSING.value));
         assertThat("and picked up by it", candidateKeys(), contains(stranded));
@@ -65,7 +64,7 @@ public class AdminBeanIT extends AbstractJobStoreIT {
      * A chunk stale in {@code READY_FOR_DELIVERY} for five minutes is parked in
      * {@code SCHEDULED_FOR_DELIVERY}, where the bulk delivery sweep takes it. Five minutes rather
      * than the processing side's ten because this window covers a real round trip to a sink, see
-     * {@code AdminBean.rescueChunksLeftReady}.
+     * {@code JobSchedulerBean.rescueChunksLeftReady}.
      */
     @org.junit.Test
     public void strandedInReadyForDelivery_isParkedForTheDeliverySweep() throws Exception {
@@ -73,7 +72,7 @@ public class AdminBeanIT extends AbstractJobStoreIT {
         JobEntity job = newPersistedJob();
         TrackingKey stranded = seed(job, 0, READY_FOR_DELIVERY, Instant.now().minus(Duration.ofMinutes(6)));
 
-        persistenceContext.run(() -> newAdminBean(newDependencyTrackingService()).rescueChunksLeftReady());
+        persistenceContext.run(() -> newJobSchedulerBean(newDependencyTrackingService()).rescueChunksLeftReady());
 
         assertThat(statusOf(stranded), is(SCHEDULED_FOR_DELIVERY.value));
     }
@@ -90,7 +89,7 @@ public class AdminBeanIT extends AbstractJobStoreIT {
         TrackingKey processing = seed(job, 0, READY_FOR_PROCESSING, Instant.now().minus(Duration.ofMinutes(9)));
         TrackingKey delivery = seed(job, 1, READY_FOR_DELIVERY, Instant.now().minus(Duration.ofMinutes(4)));
 
-        persistenceContext.run(() -> newAdminBean(newDependencyTrackingService()).rescueChunksLeftReady());
+        persistenceContext.run(() -> newJobSchedulerBean(newDependencyTrackingService()).rescueChunksLeftReady());
 
         assertThat("processing", statusOf(processing), is(READY_FOR_PROCESSING.value));
         assertThat("delivery", statusOf(delivery), is(READY_FOR_DELIVERY.value));
@@ -122,18 +121,15 @@ public class AdminBeanIT extends AbstractJobStoreIT {
             }
         }.withRepository(newDependencyTrackingRepository()).init();
 
-        persistenceContext.run(() -> newAdminBean(dispatchingBehindTheSweep).rescueChunksLeftReady());
+        persistenceContext.run(() -> newJobSchedulerBean(dispatchingBehindTheSweep).rescueChunksLeftReady());
 
         assertThat("left with the processor", statusOf(key), is(QUEUED_FOR_PROCESSING.value));
     }
 
     // ---------------------------------------------------------------- fixtures
 
-    private AdminBean newAdminBean(DependencyTrackingService trackingService) {
-        AdminBean adminBean = new AdminBean();
-        adminBean.dependencyTrackingService = trackingService;
-        adminBean.sweepMetrics = mock(SweepMetrics.class);
-        return adminBean;
+    private JobSchedulerBean newJobSchedulerBean(DependencyTrackingService trackingService) {
+        return new JobSchedulerBean(null, null, null, null, trackingService, null, null);
     }
 
     private List<TrackingKey> candidateKeys() {

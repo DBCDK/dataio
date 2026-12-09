@@ -9,7 +9,6 @@ import dk.dbc.dataio.commons.types.Constants;
 import dk.dbc.dataio.commons.types.Sink;
 import dk.dbc.dataio.commons.types.SinkContent;
 import dk.dbc.dataio.commons.types.rest.JobStoreServiceConstants;
-import dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus;
 import dk.dbc.dataio.jobstore.distributed.DependencyTracking;
 import dk.dbc.dataio.jobstore.distributed.DependencyTrackingRO;
 import dk.dbc.dataio.jobstore.distributed.TrackingKey;
@@ -74,8 +73,6 @@ import java.util.stream.Stream;
 
 import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.QUEUED_FOR_DELIVERY;
 import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.QUEUED_FOR_PROCESSING;
-import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.READY_FOR_DELIVERY;
-import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.READY_FOR_PROCESSING;
 import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.SCHEDULED_FOR_DELIVERY;
 import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.SCHEDULED_FOR_PROCESSING;
 
@@ -137,6 +134,8 @@ public class AdminBean {
     public void updateStaleChunks() {
         if(Hazelcast.isSlave()) return;
         try (Timer.Context ignored = sweepMetrics.time(Sweep.STALE)) {
+            // Hold no row locks in this transaction until advanceChunksWhosePhaseFinished has
+            // returned, see JobSchedulerBean#advanceCompletedChunk.
             rescueChunksLeftReady();
             Stream<DependencyTrackingRO> delStream = dependencyTrackingService.getStaleDependencies(QUEUED_FOR_DELIVERY, Duration.ofHours(1)).stream().filter(this::isTimeout);
             Stream<DependencyTrackingRO> procStream = dependencyTrackingService.getStaleDependencies(QUEUED_FOR_PROCESSING, processorTimeout).stream();
@@ -158,52 +157,17 @@ public class AdminBean {
     }
 
     /**
-     * Re-drives the chunks whose dispatch attempt was fired and never arrived.
+     * Runs {@link JobSchedulerBean#rescueChunksLeftReady} and counts what it moved.
      * <p>
-     * Both {@code READY_*} statuses mean the same thing: whoever put the chunk here went straight on
-     * to dispatch it, so the status is held for the length of one attempt and no longer. An attempt
-     * that dies leaves the chunk with nothing else watching it, since the bulk sweeps read only the
-     * {@code SCHEDULED_*} statuses, and moving it to its own {@code SCHEDULED_*} status is what hands
-     * it to the sweep that does.
-     * <p>
-     * Validated in both cases, because each target has exactly one legal predecessor, which is the
-     * status the query selected on. That makes the write the precise guard against a chunk that
-     * moved on between the query and the write: unvalidated, the delivery side would push a chunk
-     * the sink already holds back to {@code SCHEDULED_FOR_DELIVERY} and the next sweep would deliver
-     * its items a second time.
-     * <p>
-     * The two timeouts answer different questions and are deliberately not the same number. Five
-     * minutes on the delivery side covers a real round trip to a sink. The processing side's attempt
-     * is an EJB asynchronous invocation made as the chunk's row commits, so it is milliseconds in
-     * health, and its timeout is set by the other risk instead: a large partitioning burst queues
-     * those invocations, and a sweep firing while they are still draining hands the same chunks to
-     * the bulk submitter, leaving every queued invocation to find its chunk already claimed. Ten
-     * minutes sits far above any backlog that queue plausibly holds, and still bounds a stranded
-     * chunk to minutes rather than to the hourly sweeps.
+     * The rescue lives on {@link JobSchedulerBean} because its own transaction comes from the EJB
+     * proxy, and a call from this bean to one of its own methods bypasses the proxy. Called through
+     * it, the rescue commits before the sweep goes on, see
+     * {@link JobSchedulerBean#advanceCompletedChunk}.
      */
     void rescueChunksLeftReady() {
-        sweepMetrics.countRepairs(Repair.READY_RESCUED_DELIVERY,
-                rescue(READY_FOR_DELIVERY, Duration.ofMinutes(5), SCHEDULED_FOR_DELIVERY));
-        sweepMetrics.countRepairs(Repair.READY_RESCUED_PROCESSING,
-                rescue(READY_FOR_PROCESSING, Duration.ofMinutes(10), SCHEDULED_FOR_PROCESSING));
-    }
-
-    /**
-     * Moves the chunks stale in one {@code READY_*} status to their {@code SCHEDULED_*} status.
-     *
-     * @param ready     status the chunks are stranded in
-     * @param staleFor  how long a chunk has to have been in that status
-     * @param scheduled status the sweep that dispatches reads
-     * @return how many chunks were moved, leaving out those that moved on before the write
-     */
-    private int rescue(ChunkSchedulingStatus ready, Duration staleFor, ChunkSchedulingStatus scheduled) {
-        int rescued = 0;
-        for (DependencyTrackingRO dt : dependencyTrackingService.getStaleDependencies(ready, staleFor)) {
-            if (dependencyTrackingService.setValidatedStatus(dt.getKey(), scheduled).isPresent()) {
-                rescued++;
-            }
-        }
-        return rescued;
+        JobSchedulerBean.RescueCounts rescued = jobSchedulerBean.rescueChunksLeftReady();
+        sweepMetrics.countRepairs(Repair.READY_RESCUED_DELIVERY, rescued.delivery());
+        sweepMetrics.countRepairs(Repair.READY_RESCUED_PROCESSING, rescued.processing());
     }
 
     /**
@@ -234,10 +198,8 @@ public class AdminBean {
      * themselves, so calling them here keeps that guard.
      * <p>
      * The stale sweep runs first, since what it rescues is what the parked sweep then has to
-     * dispatch. Neither dispatch happens during this call: both go through an asynchronous
-     * invocation that runs in its own transaction and so cannot see what this one has yet to
-     * commit. A chunk this reaches is therefore sent a moment after the response, by that
-     * invocation or by the once-a-second sweep behind it.
+     * dispatch. Both dispatches are asynchronous, so the call does not wait for any chunk to be
+     * sent, and a chunk may go out before or after the response.
      *
      * @return an acknowledgement that both sweeps ran
      */

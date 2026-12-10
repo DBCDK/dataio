@@ -13,6 +13,7 @@ import dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus;
 import dk.dbc.dataio.jobstore.distributed.DependencyTracking;
 import dk.dbc.dataio.jobstore.distributed.TrackingKey;
 import dk.dbc.dataio.jobstore.service.AbstractJobStoreIT;
+import dk.dbc.dataio.jobstore.service.dependencytracking.Acknowledgement;
 import dk.dbc.dataio.jobstore.service.dependencytracking.DependencyTrackingService;
 import dk.dbc.dataio.jobstore.service.entity.ChunkEntity;
 import dk.dbc.dataio.jobstore.service.entity.JobEntity;
@@ -170,22 +171,20 @@ public class JobSchedulerBeanIT extends AbstractJobStoreIT {
     }
 
     /**
-     * A delivery result for a chunk whose row is back out for delivery means the sink has taken
+     * A delivery result for a chunk whose row is still out for delivery means the sink has taken
      * the items and nothing recorded it, so it will be handed them a second time.
      * <p>
-     * The acknowledgement removes exactly {@code QUEUED_FOR_DELIVERY}, so this needs the row to
-     * hold that status at the read and not at the delete, which is what the dispatch of a resent
-     * chunk produces between the two. Arranged with a stubbed service, since the window cannot be
-     * hit from a single thread.
+     * The acknowledgement locks the row and then removes exactly {@code QUEUED_FOR_DELIVERY}, so
+     * the database cannot produce a miss against a row in that status. Arranged with a stubbed
+     * service, which keeps the warning tested should the two statements ever drift apart.
      */
     @org.junit.Test
     public void chunkDeliveringDone_rowBackOutForDelivery_countsAStuckChunk() throws Exception {
         startHazelcastWith(null);
         TrackingKey key = new TrackingKey(7, 0);
         DependencyTrackingService trackingService = mock(DependencyTrackingService.class);
-        when(trackingService.acknowledgeDelivery(key)).thenReturn(Optional.empty());
-        when(trackingService.get(key)).thenReturn(
-                new DependencyTracking(key, 1, 0).setStatus(QUEUED_FOR_DELIVERY));
+        when(trackingService.acknowledgeDelivery(key)).thenReturn(new Acknowledgement<>(
+                Optional.empty(), Optional.of(new DependencyTracking(key, 1, 0).setStatus(QUEUED_FOR_DELIVERY))));
         Counter stuckChunks = mock(Counter.class);
         JobSchedulerBean bean = new JobSchedulerBean(entityManager, mock(JobSchedulerTransactionsBean.class),
                 null, null, trackingService, newJobGateBean(), newDeliveryDispatchRepository());

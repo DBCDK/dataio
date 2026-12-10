@@ -64,14 +64,23 @@ import java.util.OptionalInt;
  * in flight.
  * <p>
  * <b>The delivery acknowledgement inverts that order and is still safe.</b>
- * {@link JobSchedulerBean#chunkDeliveringDone} deletes the chunk's {@code dependencytracking} row
- * first and calls {@link #advanceGateState} afterwards in the same transaction, so it holds a
- * {@code dependencytracking} row lock before it takes the job row and the advisory lock. What
- * rules out the cycle there is that the two row sets are disjoint by gate state: the delete only
- * ever matches a chunk in {@code QUEUED_FOR_DELIVERY}, which no dispatch path grants a closed gate,
- * while every gate write taken under the advisory lock matches {@code NOT gate_open}. The one
- * writer that does not respect the split is the wholesale drop of a job's rows, which is why it
- * commits on its own, see {@code DependencyTrackingService.removeJobId}.
+ * {@link JobSchedulerBean#chunkDeliveringDone} locks the chunk's {@code dependencytracking} row,
+ * whatever its status, deletes it if it is in {@code QUEUED_FOR_DELIVERY}, and only then calls
+ * {@link #advanceGateState} in the same transaction. It therefore holds a
+ * {@code dependencytracking} row lock before it takes the job row and the advisory lock. Two
+ * things rule out a cycle there:
+ * <ul>
+ * <li>The acknowledging transaction holds no lock while it waits for the row, so that wait cannot
+ *     close a cycle.</li>
+ * <li>It goes on to the job row and the advisory lock only when the row it locked is in
+ *     {@code QUEUED_FOR_DELIVERY}, which no dispatch path grants a closed gate, while every gate
+ *     write taken under the advisory lock matches {@code NOT gate_open}. The rows it holds while
+ *     it waits for those locks are therefore disjoint from the rows the gate writes want.</li>
+ * </ul>
+ * The processing acknowledgement locks its row the same way and takes neither the job row nor the
+ * advisory lock afterwards. The one writer that does not respect the split is the wholesale drop
+ * of a job's rows, which is why it commits on its own, see
+ * {@code DependencyTrackingService.removeJobId}.
  * <p>
  * Two consequences that look wrong until read against that rule. The re-trigger writes
  * {@code termination_barrier_lifted} <i>before</i> taking the advisory lock, and

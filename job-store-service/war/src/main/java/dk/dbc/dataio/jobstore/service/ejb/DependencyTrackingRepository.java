@@ -42,6 +42,9 @@ import java.util.stream.IntStream;
  * <li>{@link #resend} couples the status change and the retry increment, so a chunk cannot be sent
  *     again twice.</li>
  * </ul>
+ * The completion callbacks run {@link #lockRow} before the first two, so that they decide against
+ * the committed outcome of a dispatch still in flight rather than against the status it replaces.
+ * <p>
  * Everything here is a native query on the caller's {@link EntityManager}, so it runs in the
  * caller's transaction and on its connection, matching {@link JobGateRepository} and
  * {@link DeliveryDispatchRepository}. Native rather than JPA because {@code dependencytracking} has
@@ -286,6 +289,41 @@ public class DependencyTrackingRepository extends RepositoryBase {
         @SuppressWarnings("unchecked")
         List<Object[]> rows = entityManager.createNativeQuery(
                         "SELECT " + COLUMNS + " FROM dependencytracking WHERE jobid = ?1 AND chunkid = ?2")
+                .setParameter(1, key.getJobId())
+                .setParameter(2, key.getChunkId())
+                .getResultList();
+        return rows.stream().findFirst().map(DependencyTrackingRepository::fromRow);
+    }
+
+    /**
+     * Locks a chunk's row with {@code FOR UPDATE} and returns it as last committed.
+     * <p>
+     * A completion callback calls this before its status-qualified statement. The JMS send of a
+     * dispatch reaches its consumer before the dispatch's database transaction commits, so the
+     * reply can arrive while the dispatch still holds the row uncommitted. The status-qualified
+     * statement alone would skip such a row: under READ COMMITTED an {@code UPDATE} or
+     * {@code DELETE} waits for a concurrent writer only when the committed version of the row
+     * matches its {@code WHERE} clause, and the committed version still holds the status from
+     * before the dispatch. This query filters on the key alone, so it waits for the dispatch to
+     * commit or roll back, and the next statement in the same transaction sees the outcome.
+     * <p>
+     * The wait covers a row another transaction has updated. A row another transaction has
+     * inserted is different: until that insert commits the row does not exist for this query, so
+     * this returns empty at once.
+     * <p>
+     * The lock has to be a statement of its own. Folded into the status-qualified statement, for
+     * example as {@code WITH l AS (SELECT ... FOR UPDATE) DELETE ...}, the outer statement keeps
+     * the snapshot it started with, sees the old version, and skips the row even after the lock has
+     * been granted.
+     *
+     * @param key chunk whose row is locked
+     * @return the locked row, or empty if the chunk has no row, in which case nothing is locked
+     */
+    @Timed
+    public Optional<DependencyTracking> lockRow(TrackingKey key) {
+        @SuppressWarnings("unchecked")
+        List<Object[]> rows = entityManager.createNativeQuery(
+                        "SELECT " + COLUMNS + " FROM dependencytracking WHERE jobid = ?1 AND chunkid = ?2 FOR UPDATE")
                 .setParameter(1, key.getJobId())
                 .setParameter(2, key.getChunkId())
                 .getResultList();

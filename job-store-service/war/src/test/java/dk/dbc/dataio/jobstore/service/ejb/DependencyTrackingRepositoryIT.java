@@ -9,6 +9,7 @@ import dk.dbc.dataio.jobstore.distributed.DependencyTracking;
 import dk.dbc.dataio.jobstore.distributed.StatusChangeEvent;
 import dk.dbc.dataio.jobstore.distributed.TrackingKey;
 import dk.dbc.dataio.jobstore.service.AbstractJobStoreIT;
+import dk.dbc.dataio.jobstore.service.dependencytracking.Acknowledgement;
 import dk.dbc.dataio.jobstore.service.entity.ChunkEntity;
 import dk.dbc.dataio.jobstore.service.entity.JobEntity;
 import jakarta.persistence.EntityManager;
@@ -23,6 +24,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.QUEUED_FOR_DELIVERY;
 import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.QUEUED_FOR_PROCESSING;
@@ -37,7 +39,7 @@ import static org.hamcrest.Matchers.contains;
 /**
  * The statements that make {@code dependencytracking} the sole store of chunk scheduling state.
  * <p>
- * Three of them carry a concurrency property, and each is exercised here with the interleaving
+ * Four of them carry a concurrency property, and each is exercised here with the interleaving
  * arranged by hand rather than hoped for: two threads released together often run one call to
  * completion before the other starts, and against a completed call every implementation looks
  * correct. The first call is driven directly and its transaction held open, and the second is
@@ -180,6 +182,186 @@ public class DependencyTrackingRepositoryIT extends AbstractJobStoreIT {
 
         assertThat("nothing removed", removed.isPresent(), is(false));
         assertThat("row still there", statusOf(key), is(SCHEDULED_FOR_DELIVERY.value));
+    }
+
+    // ---------------------------------------------------------------- completion callbacks overtaking their dispatch
+
+    /**
+     * A delivery acknowledgement that arrives while the dispatch of the same chunk is uncommitted
+     * waits for it, and then removes the row the dispatch committed.
+     * <p>
+     * Without the lock the delete sees {@code SCHEDULED_FOR_DELIVERY}, skips the row without
+     * waiting, and the dispatch commits a status no acknowledgement will reach.
+     */
+    @org.junit.Test
+    public void acknowledgeDelivery_dispatchInFlightCommits_removesTheRow() throws Exception {
+        JobEntity job = newPersistedJob();
+        TrackingKey key = seed(job, 0, SCHEDULED_FOR_DELIVERY, Priority.NORMAL);
+
+        Acknowledgement<DependencyTracking> acknowledgement = acknowledgeDuringDispatch(key,
+                QUEUED_FOR_DELIVERY, true, em -> newDependencyTrackingService(em).acknowledgeDelivery(key));
+
+        assertThat("removed", acknowledgement.outcome().isPresent(), is(true));
+        assertThat("found as the dispatch committed it", acknowledgement.locked().orElseThrow().getStatus(),
+                is(QUEUED_FOR_DELIVERY));
+        assertThat("row gone", rowExists(key), is(false));
+    }
+
+    /**
+     * A dispatch that rolls back leaves its earlier status, and the acknowledgement reports that
+     * status rather than removing the row.
+     */
+    @org.junit.Test
+    public void acknowledgeDelivery_dispatchInFlightRollsBack_reportsTheEarlierStatus() throws Exception {
+        JobEntity job = newPersistedJob();
+        TrackingKey key = seed(job, 0, SCHEDULED_FOR_DELIVERY, Priority.NORMAL);
+
+        Acknowledgement<DependencyTracking> acknowledgement = acknowledgeDuringDispatch(key,
+                QUEUED_FOR_DELIVERY, false, em -> newDependencyTrackingService(em).acknowledgeDelivery(key));
+
+        assertThat("nothing removed", acknowledgement.outcome().isPresent(), is(false));
+        assertThat("found as before the dispatch", acknowledgement.locked().orElseThrow().getStatus(),
+                is(SCHEDULED_FOR_DELIVERY));
+        assertThat("row untouched", statusOf(key), is(SCHEDULED_FOR_DELIVERY.value));
+    }
+
+    /**
+     * The processing side of the same race. A processed result that arrives while the dispatch is
+     * uncommitted waits for it, and then advances the status the dispatch committed.
+     */
+    @org.junit.Test
+    public void acknowledgeProcessing_dispatchInFlightCommits_advancesTheRow() throws Exception {
+        JobEntity job = newPersistedJob();
+        TrackingKey key = seed(job, 0, READY_FOR_PROCESSING, Priority.NORMAL);
+
+        Acknowledgement<StatusChangeEvent> acknowledgement = acknowledgeDuringDispatch(key,
+                QUEUED_FOR_PROCESSING, true, em -> newDependencyTrackingService(em).acknowledgeProcessing(key));
+
+        assertThat("advanced", acknowledgement.outcome().isPresent(), is(true));
+        assertThat("found as the dispatch committed it", acknowledgement.locked().orElseThrow().getStatus(),
+                is(QUEUED_FOR_PROCESSING));
+        assertThat("row", statusOf(key), is(READY_FOR_DELIVERY.value));
+    }
+
+    /**
+     * A processing dispatch that rolls back leaves its earlier status, which the acknowledgement
+     * reports without moving the row.
+     */
+    @org.junit.Test
+    public void acknowledgeProcessing_dispatchInFlightRollsBack_reportsTheEarlierStatus() throws Exception {
+        JobEntity job = newPersistedJob();
+        TrackingKey key = seed(job, 0, READY_FOR_PROCESSING, Priority.NORMAL);
+
+        Acknowledgement<StatusChangeEvent> acknowledgement = acknowledgeDuringDispatch(key,
+                QUEUED_FOR_PROCESSING, false, em -> newDependencyTrackingService(em).acknowledgeProcessing(key));
+
+        assertThat("nothing advanced", acknowledgement.outcome().isPresent(), is(false));
+        assertThat("found as before the dispatch", acknowledgement.locked().orElseThrow().getStatus(),
+                is(READY_FOR_PROCESSING));
+        assertThat("row untouched", statusOf(key), is(READY_FOR_PROCESSING.value));
+    }
+
+    /**
+     * A chunk with no row returns empty, and the call leaves nothing locked for a writer to wait on.
+     */
+    @org.junit.Test
+    public void lockRow_missingRow_returnsEmptyAndLocksNothing() throws Exception {
+        JobEntity job = newPersistedJob();
+        TrackingKey missing = new TrackingKey(job.getId(), 0);
+        TrackingKey present = seed(job, 1, QUEUED_FOR_DELIVERY, Priority.NORMAL);
+
+        EntityManager lockingEm = entityManager.getEntityManagerFactory().createEntityManager();
+        try {
+            lockingEm.getTransaction().begin();
+            Optional<DependencyTracking> locked = newDependencyTrackingRepository(lockingEm)
+                    .lockRow(missing);
+            assertThat("nothing found", locked.isPresent(), is(false));
+
+            Optional<DependencyTracking> removed = persistenceContext.run(() ->
+                    newDependencyTrackingRepository().delete(present, QUEUED_FOR_DELIVERY));
+            assertThat("another row of the job is not held", removed.isPresent(), is(true));
+        } finally {
+            rollbackAndClose(lockingEm);
+        }
+    }
+
+    /**
+     * The stale sweep nests a completion call in a transaction of its own while its own
+     * transaction holds the rows it rescued from {@code READY_*}. The nested call locks only the
+     * stale {@code QUEUED_*} row it was handed, so it completes rather than waiting on the sweep.
+     * Bounded by a timeout, since the failure this guards against is a hang.
+     */
+    @org.junit.Test
+    public void acknowledgement_nestedInASweepHoldingRescuedRows_completes() throws Exception {
+        JobEntity job = newPersistedJob();
+        TrackingKey rescued = seed(job, 0, READY_FOR_DELIVERY, Priority.NORMAL);
+        TrackingKey stale = seed(job, 1, QUEUED_FOR_DELIVERY, Priority.NORMAL);
+
+        EntityManager sweepEm = entityManager.getEntityManagerFactory().createEntityManager();
+        EntityManager nestedEm = entityManager.getEntityManagerFactory().createEntityManager();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Acknowledgement<DependencyTracking> acknowledgement;
+        try {
+            sweepEm.getTransaction().begin();
+            assertThat("the sweep rescued its row", newDependencyTrackingService(sweepEm)
+                    .setValidatedStatus(rescued, SCHEDULED_FOR_DELIVERY).isPresent(), is(true));
+
+            acknowledgement = executor.submit(() -> runInTransaction(nestedEm,
+                    () -> newDependencyTrackingService(nestedEm).acknowledgeDelivery(stale)))
+                    .get(30, TimeUnit.SECONDS);
+            sweepEm.getTransaction().commit();
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(30, TimeUnit.SECONDS);
+            rollbackAndClose(sweepEm);
+            rollbackAndClose(nestedEm);
+        }
+
+        assertThat("the stale chunk was acknowledged", acknowledgement.outcome().isPresent(), is(true));
+    }
+
+    /**
+     * Runs an acknowledgement while a dispatch of the same chunk is uncommitted, and returns what
+     * it decided once the dispatch has finished.
+     * <p>
+     * The dispatch moves the row to the given status in a transaction held open. The
+     * acknowledgement then runs on another thread, and {@link #awaitRowLockWaiters} polls
+     * {@code pg_stat_activity} until one backend is blocked on a row lock, which fails the test if
+     * the acknowledgement never blocks. The acknowledgement must still be unfinished at that point.
+     * Only then does the dispatch commit or roll back, so the result shows which version of the
+     * row the acknowledgement decided against. Without the lock the acknowledgement skips the row,
+     * finishes at once, and the wait assertion fails.
+     *
+     * @return what the acknowledgement returned once the dispatch had finished
+     */
+    private <T> Acknowledgement<T> acknowledgeDuringDispatch(TrackingKey key, ChunkSchedulingStatus dispatched,
+            boolean commit, Function<EntityManager, Acknowledgement<T>> acknowledge) throws Exception {
+        EntityManager dispatchEm = entityManager.getEntityManagerFactory().createEntityManager();
+        EntityManager acknowledgementEm = entityManager.getEntityManagerFactory().createEntityManager();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            dispatchEm.getTransaction().begin();
+            assertThat("the dispatch claimed the chunk", newDependencyTrackingRepository(dispatchEm)
+                    .updateStatusValidated(key, dispatched).isPresent(), is(true));
+
+            Future<Acknowledgement<T>> acknowledgement = executor.submit(() ->
+                    runInTransaction(acknowledgementEm, () -> acknowledge.apply(acknowledgementEm)));
+
+            awaitRowLockWaiters(1);
+            assertThat("the acknowledgement waits for the dispatch", acknowledgement.isDone(), is(false));
+
+            if (commit) {
+                dispatchEm.getTransaction().commit();
+            } else {
+                dispatchEm.getTransaction().rollback();
+            }
+            return acknowledgement.get(30, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(30, TimeUnit.SECONDS);
+            rollbackAndClose(dispatchEm);
+            rollbackAndClose(acknowledgementEm);
+        }
     }
 
     // ---------------------------------------------------------------- the processing candidate query
@@ -521,6 +703,18 @@ public class DependencyTrackingRepositoryIT extends AbstractJobStoreIT {
             connection.commit();
         }
         return new TrackingKey(job.getId(), chunkId);
+    }
+
+    private boolean rowExists(TrackingKey key) throws SQLException {
+        try (Connection connection = newConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "select 1 from dependencytracking where jobid = ? and chunkid = ?")) {
+            statement.setInt(1, key.getJobId());
+            statement.setInt(2, key.getChunkId());
+            try (var resultSet = statement.executeQuery()) {
+                return resultSet.next();
+            }
+        }
     }
 
     private int statusOf(TrackingKey key) throws SQLException {

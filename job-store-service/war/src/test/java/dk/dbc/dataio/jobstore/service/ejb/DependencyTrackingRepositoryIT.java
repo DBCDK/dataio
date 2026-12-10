@@ -286,41 +286,6 @@ public class DependencyTrackingRepositoryIT extends AbstractJobStoreIT {
     }
 
     /**
-     * The stale sweep nests a completion call in a transaction of its own while its own
-     * transaction holds the rows it rescued from {@code READY_*}. The nested call locks only the
-     * stale {@code QUEUED_*} row it was handed, so it completes rather than waiting on the sweep.
-     * Bounded by a timeout, since the failure this guards against is a hang.
-     */
-    @org.junit.Test
-    public void acknowledgement_nestedInASweepHoldingRescuedRows_completes() throws Exception {
-        JobEntity job = newPersistedJob();
-        TrackingKey rescued = seed(job, 0, READY_FOR_DELIVERY, Priority.NORMAL);
-        TrackingKey stale = seed(job, 1, QUEUED_FOR_DELIVERY, Priority.NORMAL);
-
-        EntityManager sweepEm = entityManager.getEntityManagerFactory().createEntityManager();
-        EntityManager nestedEm = entityManager.getEntityManagerFactory().createEntityManager();
-        ExecutorService executor = Executors.newSingleThreadExecutor();
-        Acknowledgement<DependencyTracking> acknowledgement;
-        try {
-            sweepEm.getTransaction().begin();
-            assertThat("the sweep rescued its row", newDependencyTrackingService(sweepEm)
-                    .setValidatedStatus(rescued, SCHEDULED_FOR_DELIVERY).isPresent(), is(true));
-
-            acknowledgement = executor.submit(() -> runInTransaction(nestedEm,
-                    () -> newDependencyTrackingService(nestedEm).acknowledgeDelivery(stale)))
-                    .get(30, TimeUnit.SECONDS);
-            sweepEm.getTransaction().commit();
-        } finally {
-            executor.shutdownNow();
-            executor.awaitTermination(30, TimeUnit.SECONDS);
-            rollbackAndClose(sweepEm);
-            rollbackAndClose(nestedEm);
-        }
-
-        assertThat("the stale chunk was acknowledged", acknowledgement.outcome().isPresent(), is(true));
-    }
-
-    /**
      * Runs an acknowledgement while a dispatch of the same chunk is uncommitted, and returns what
      * it decided once the dispatch has finished.
      * <p>

@@ -37,12 +37,12 @@ The harvester works in two stages that run independently on every instance.
 
 **Ingest** takes rows from the rawrepo queue in short transactions and upserts them into
 `harvest_record`, one row per config and record, in the harvester's own tasks database. The upsert
-merges every queue row of a record, from any priority queue, into that one row: the highest
-priority, the oldest and newest `queued` timestamps, and a `seq` counter. Ingest makes no record
-service calls.
+merges every queue row of a pending record, from any priority queue, into that one row: the
+highest priority, the time of its first ingest, and a `seq` counter. Ingest makes no record service
+calls.
 
 **Process** runs batches. A batch locks a set of pending records, fetches them, creates the jobs,
-marks the records done and commits. The commit releases the locks.
+deletes the records and commits. The commit releases the locks.
 
 ### Row locks held for the length of a batch
 
@@ -52,7 +52,7 @@ jobs exist. A record is therefore in at most one batch at a time, and the next f
 starts only after the job holding the previous fetch has a job id. That is the order guarantee, for
 any number of instances, batches and fetch threads.
 
-The locks live in their own table so that ingest never waits for a batch. Ingest updates
+The locks live in their own table so that ingest never waits for the lock a batch holds. Ingest updates
 `harvest_record` and only inserts into `harvest_lock` with `ON CONFLICT DO NOTHING`, which does not
 wait for a row lock. A record queued again while it is in a batch gets a higher `seq`, and the
 batch leaves it pending when it completes.
@@ -62,14 +62,12 @@ locks are gone. TCP keepalive settings on the batch connections bound the time t
 node to about two minutes. Before every `addFile` and `createJob`, a batch runs `SELECT 1` on its
 own connection, so a batch whose session the database has ended stops before creating more jobs.
 
-### Dropping queue rows already covered by a fetch
+### Delete records when their jobs exist
 
-`harvest_record` keeps `fetched_at`, the start of the latest fetch whose job was created, for a
-retention period after the record is done. Ingest drops a queue row whose `queued` timestamp is
-more than a margin earlier than `fetched_at`. The margin is the longest an update-service
-transaction can run, because `queued` is set while that transaction runs and not at its commit. A
-row older than that belongs to a change committed before the fetch started, so the fetch already
-got it.
+A record has rows in `harvest_record` and `harvest_lock` only while it is pending. When its job
+has been created, the batch deletes both rows, unless the record was queued again during the batch.
+A queue row that arrives later starts a new pending row and a new fetch. Pending records are taken
+oldest first within a priority, by the time of their first ingest, which the harvester supplies.
 
 ### No XA
 
@@ -127,6 +125,15 @@ depend on the heartbeat interval and the reaper, and a pod that stalls past its 
 running creates jobs for records another batch has already taken. Row locks give the same
 exclusion with nothing to renew, and Postgres releases them when the session ends.
 
+**Drop queue rows already covered by a fetch.** Done records could keep the start of their last
+fetch for a retention period, and ingest could drop a queue row whose rawrepo `queued` timestamp
+is more than a margin earlier. That saves a fetch for rows arriving after their record was
+harvested, mostly low queue rows for records already harvested from high, which are few. It needs
+the margin to cover the longest update-service transaction, since `queued` is set before that
+transaction commits, and clock skew between rawrepo and the harvester to stay far below it. A
+margin that is too small drops record versions without a trace. It also needs the done rows, a
+cleanup job and the rawrepo `queued` timestamp passed through the connector.
+
 **Locks on `harvest_record` itself.** Locking the record rows would make every ingest of a record
 in a batch wait for that batch, which can take minutes. With the separate `harvest_lock` table,
 ingest runs at full speed while records are in batches.
@@ -158,8 +165,9 @@ safety with one path.
 
 ## Consequences
 
-Every record version reaches job-store in order. Duplicate queue rows cost one fetch, also across
-priority queues and across days within the retention period. Rawrepo transactions last
+Every record version reaches job-store in order. Duplicate queue rows cost one fetch while the
+record is pending, also across priority queues. A queue row that arrives after its record's job was
+created costs another fetch, which delivers the current version again. Rawrepo transactions last
 milliseconds. Throughput grows with instances and with batches in flight, bound by the record
 service.
 
@@ -171,11 +179,8 @@ leak reclaim off, and the batch connections need TCP keepalive set per session, 
 base image drops JDBC URL parameters.
 
 The lock statement steps over every record in flight at about 4.6 µs each, so the rows in flight
-per config are capped. Done rows are kept for a retention period and deleted by a cleanup timer.
-
-The margin is a trade. Too small, and a change from an update-service transaction that runs longer
-than the margin can be dropped. Too large, and more queue rows count as new work and are fetched
-again. Clock skew between the rawrepo database and the harvester shrinks the effective margin.
+per config are capped. Every record is inserted and deleted once per fetch in both tables, so
+autovacuum has to keep up with `harvest_lock` as well as `harvest_record`.
 
 `SELECT 1` fencing leaves a gap: a session that ends between the check and the job-store request
 can still let a newer job overtake an older one. Closing it would need job-store to take part.

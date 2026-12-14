@@ -4,6 +4,7 @@ import dk.dbc.dataio.bfs.api.BinaryFileStore;
 import dk.dbc.dataio.commons.types.JobSpecification;
 import dk.dbc.dataio.commons.utils.jobstore.JobStoreServiceConnector;
 import dk.dbc.dataio.filestore.service.connector.FileStoreServiceConnector;
+import dk.dbc.dataio.harvester.rr.v3.queue.Fence;
 import dk.dbc.dataio.harvester.types.HarvesterException;
 
 public class HarvesterJobBuilderFactory {
@@ -18,9 +19,9 @@ public class HarvesterJobBuilderFactory {
         this.jobStoreServiceConnector = jobStoreServiceConnector;
     }
 
-    public HarvesterJobBuilder newHarvesterJobBuilder(JobSpecification jobSpecificationTemplate)
+    public HarvesterJobBuilder newHarvesterJobBuilder(JobSpecification jobSpecificationTemplate, Fence fence)
             throws NullPointerException, HarvesterException {
         return new HarvesterJobBuilder(binaryFileStore, fileStoreServiceConnector, jobStoreServiceConnector,
-                jobSpecificationTemplate);
+                jobSpecificationTemplate, fence);
     }
 }

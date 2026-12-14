@@ -8,6 +8,8 @@ import dk.dbc.dataio.commons.time.StopWatch;
 import dk.dbc.dataio.commons.types.AddiMetaData;
 import dk.dbc.dataio.commons.types.Diagnostic;
 import dk.dbc.dataio.commons.types.JobSpecification;
+import dk.dbc.dataio.harvester.rr.v3.queue.Fence;
+import dk.dbc.dataio.harvester.rr.v3.queue.PartialBatchException;
 import dk.dbc.dataio.harvester.task.TaskRepo;
 import dk.dbc.dataio.harvester.types.HarvesterException;
 import dk.dbc.dataio.harvester.types.HarvesterInvalidRecordException;
@@ -53,9 +55,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -63,6 +67,24 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+/**
+ * Fetches rawrepo records for one harvester config and creates dataIO jobs from them, one job per
+ * submitter.
+ * <p>
+ * An operation serves one call of one of two entry points, and each caller creates its own
+ * operation. {@link #executeNextTask()} harvests the next harvest task of the config in the task
+ * repository, in the caller's JTA transaction, with {@link Fence#NONE}. {@link #executeBatch(List)}
+ * harvests the records a harvest queue batch has locked, outside JTA, with the fence of the batch,
+ * and reports which records had all their jobs created, so the batch can complete them. The fence
+ * is checked before every data file upload and job creation.
+ * </p>
+ * <p>
+ * Both fetch and add records through {@code processRecordHarvestTask}, which subclasses override
+ * to unfold a record into several tasks, keep track of the jobs each record goes into, and create
+ * the jobs one submitter at a time, each after a check of the fence, stopping at the first failure.
+ * An operation is not safe for concurrent use.
+ * </p>
+ */
 public class HarvestOperation implements AutoCloseable {
     static final int DBC_LIBRARY = 191919;
     static final int DBC_LIBRARY_CATCH_ALL = 999999;
@@ -85,7 +107,9 @@ public class HarvestOperation implements AutoCloseable {
     private final MarcXchangeV1Writer marcXchangeWriter = getMarcXchangeWriter();
     private final TaskRepo taskRepo;
     private int basedOnJob = 0;
-    private final String workerKey;
+    private final Fence fence;
+    private final Map<RecordIdDTO, Set<Integer>> jobSubmitters = new LinkedHashMap<>();
+    private RecordIdDTO currentRecord;
 
     MetricRegistry metricRegistry;
 
@@ -105,91 +129,116 @@ public class HarvestOperation implements AutoCloseable {
             .withDescription("Number of unhandled exceptions caught")
             .withUnit("exceptions").build();
 
-    public HarvestOperation(String workerKey, RRV3HarvesterConfig config,
+    public HarvestOperation(String consumerId, RRV3HarvesterConfig config,
                             HarvesterJobBuilderFactory harvesterJobBuilderFactory,
-                            TaskRepo taskRepo, VipCoreLibraryRulesConnector vipCoreLibraryRulesConnector, MetricRegistry metricRegistry)
+                            TaskRepo taskRepo, VipCoreLibraryRulesConnector vipCoreLibraryRulesConnector, MetricRegistry metricRegistry,
+                            Fence fence)
             throws QueueException, SQLException, ConfigurationException {
-        this(workerKey, config, harvesterJobBuilderFactory, taskRepo,
-                new VipCoreConnection(vipCoreLibraryRulesConnector), null, null, metricRegistry);
+        this(consumerId, config, harvesterJobBuilderFactory, taskRepo,
+                new VipCoreConnection(vipCoreLibraryRulesConnector), null, null, metricRegistry, fence);
     }
 
-    HarvestOperation(String workerKey, RRV3HarvesterConfig config, HarvesterJobBuilderFactory harvesterJobBuilderFactory, TaskRepo taskRepo,
+    HarvestOperation(String consumerId, RRV3HarvesterConfig config, HarvesterJobBuilderFactory harvesterJobBuilderFactory, TaskRepo taskRepo,
                      VipCoreConnection vipCoreConnection, RawRepo3Connector rawRepoConnector, RecordServiceConnector recordServiceConnector,
-                     MetricRegistry metricRegistry) throws QueueException, SQLException, ConfigurationException {
+                     MetricRegistry metricRegistry, Fence fence) throws QueueException, SQLException, ConfigurationException {
         this.config = InvariantUtil.checkNotNullOrThrow(config, "config");
         configContent = config.getContent();
         this.harvesterJobBuilderFactory = InvariantUtil.checkNotNullOrThrow(harvesterJobBuilderFactory, "harvesterJobBuilderFactory");
         this.taskRepo = InvariantUtil.checkNotNullOrThrow(taskRepo, "taskRepo");
         this.vipCoreConnection = InvariantUtil.checkNotNullOrThrow(vipCoreConnection, "vipCoreConnection");
-        this.rawRepoConnector = rawRepoConnector != null ? rawRepoConnector : getRawRepoConnector(config, workerKey);
+        this.rawRepoConnector = rawRepoConnector != null ? rawRepoConnector : getRawRepoConnector(config,
+                InvariantUtil.checkNotNullOrThrow(consumerId, "consumerId"));
         this.recordServiceConnector = recordServiceConnector == null
                 ? (RecordServiceConnector) CONNECTOR_CACHE.computeIfAbsent(this.rawRepoConnector.getRecordServiceUrl(), url -> getRawRepoRecordServiceConnector(url))
                 : recordServiceConnector;
         this.metricRegistry = metricRegistry;
-        this.workerKey = InvariantUtil.checkNotNullOrThrow(workerKey, "workerKey");
+        this.fence = Objects.requireNonNull(fence, "fence");
     }
 
     /**
-     * Runs this harvest operation, creating dataIO jobs from harvested records.
-     * If any non-internal error occurs a record is marked as failed.
+     * Harvests the records of the next harvest task of the config in the task repository, creates
+     * dataIO jobs from them and removes the task. A record that cannot be fetched goes into its job
+     * as failed.
      *
      * @return number of records processed
-     * @throws HarvesterException on failure to complete harvest operation
+     * @throws HarvesterException on failure to create the jobs
      */
-    public int execute() throws HarvesterException {
+    public int executeNextTask() throws HarvesterException {
         try {
-            final StopWatch stopWatch = new StopWatch();
-            final Predicate<Integer> submitterSkip = getSubmitterSkipPredicate();
-            int recordCount = rawRepoConnector.dequeue(configContent.getBatchSize(), recordIds -> {
-                if (recordIds.isEmpty()) {
-                    return;
+            StopWatch stopWatch = new StopWatch();
+            RecordHarvestTaskQueue recordHarvestTaskQueue = createTaskQueue();
+            // Since we might (re)run batches with a size larger than the one currently configured
+            int batchSize = Math.max(configContent.getBatchSize(), recordHarvestTaskQueue.estimatedSize());
+            int itemsProcessed = 0;
+            RawRepoRecordHarvestTask recordHarvestTask = recordHarvestTaskQueue.poll();
+            while (recordHarvestTask != null) {
+                LOGGER.info("{} ready for harvesting", recordHarvestTask.getRecordId());
+                currentRecord = recordHarvestTask.getRecordId();
+                processRecordHarvestTask(recordHarvestTask);
+                if (++itemsProcessed == batchSize) {
+                    break;
                 }
-                for (RecordIdDTO recordId : recordIds) {
-                    if (submitterSkip.test(recordId.getAgencyId())) {
-                        LOGGER.debug("Skipping record {} due to filter {}", recordId, configContent.getSubmitterFilter());
-                        continue;
-                    }
-                    AddiMetaData metaData = new AddiMetaData()
-                            .withBibliographicRecordId(recordId.getBibliographicRecordId())
-                            .withSubmitterNumber(recordId.getAgencyId());
-                    RawRepoRecordHarvestTask task = new RawRepoRecordHarvestTask()
-                            .withRecordId(recordId)
-                            .withAddiMetaData(metaData);
-                    processRecordHarvestTask(task);
-                }
-
-                flushHarvesterJobBuilders();
-                LOGGER.info("Processed {} items from {} queue in {} ms", recordIds.size(), workerKey, stopWatch.getElapsedTime());
-            });
-            if (recordCount > 0) {
-                return recordCount;
+                recordHarvestTask = recordHarvestTaskQueue.poll();
             }
-            return reruns();
-        } catch (SQLException | HarvesterException e) {
+            createJobs();
+            recordHarvestTaskQueue.commit();
+            if (itemsProcessed > 0) {
+                LOGGER.info("Processed {} items from {} queue in {} ms", itemsProcessed,
+                        configContent.getConsumerId(), stopWatch.getElapsedTime());
+            }
+            return itemsProcessed;
+        } catch (HarvesterException e) {
             LOGGER.error(e.getMessage());
-            metricRegistry.counter(exceptionCounterMetadata, new Tag("config", workerKey)).inc();
-            if(e instanceof HarvesterException he) throw he;
-            throw new HarvesterException(e);
+            metricRegistry.counter(exceptionCounterMetadata, new Tag("config", configContent.getId())).inc();
+            throw e;
+        } finally {
+            closeHarvesterJobBuilders();
         }
     }
 
-    public int reruns() throws HarvesterException {
+    /**
+     * Fetches the given records, adds them to the jobs of their submitters and creates the jobs.
+     * <p>
+     * A record can go into the jobs of several submitters, when a subclass unfolds it into several
+     * tasks, or into none, when it is skipped. The jobs are created one submitter at a time, each
+     * after a check of the fence of the operation, and the first failure stops the creation of
+     * the rest. A record is returned when every job it went into was created, or when it went into
+     * none.
+     * </p>
+     *
+     * @param recordIds records to harvest
+     * @return records whose jobs were all created
+     * @throws PartialBatchException when a job could not be created, holding the records whose
+     *                               jobs were all created before that
+     * @throws HarvesterException    on any other failure, no job created
+     */
+    public List<RecordIdDTO> executeBatch(List<RecordIdDTO> recordIds) throws HarvesterException {
         StopWatch stopWatch = new StopWatch();
-        RecordHarvestTaskQueue recordHarvestTaskQueue = createRerunQueue();
-        // Since we might (re)run batches with a size larger than the one currently configured
-        int batchSize = Math.max(configContent.getBatchSize(), recordHarvestTaskQueue.estimatedSize());
-        int itemsProcessed = 0;
-        RawRepoRecordHarvestTask recordHarvestTask = recordHarvestTaskQueue.poll();
-        while (recordHarvestTask != null) {
-            LOGGER.info("{} ready for harvesting", recordHarvestTask.getRecordId());
-            processRecordHarvestTask(recordHarvestTask);
-            if (++itemsProcessed == batchSize) break;
-            recordHarvestTask = recordHarvestTaskQueue.poll();
+        jobSubmitters.clear();
+        try {
+            Predicate<Integer> submitterSkip = getSubmitterSkipPredicate();
+            for (RecordIdDTO recordId : recordIds) {
+                jobSubmitters.put(recordId, new HashSet<>());
+                if (submitterSkip.test(recordId.getAgencyId())) {
+                    LOGGER.debug("Skipping record {} due to filter {}", recordId, configContent.getSubmitterFilter());
+                    continue;
+                }
+                currentRecord = recordId;
+                processRecordHarvestTask(new RawRepoRecordHarvestTask()
+                        .withRecordId(recordId)
+                        .withAddiMetaData(new AddiMetaData()
+                                .withBibliographicRecordId(recordId.getBibliographicRecordId())
+                                .withSubmitterNumber(recordId.getAgencyId())));
+            }
+            List<RecordIdDTO> completed = createJobs();
+            LOGGER.info("Processed {} records in {} ms", recordIds.size(), stopWatch.getElapsedTime());
+            return completed;
+        } catch (HarvesterException e) {
+            metricRegistry.counter(exceptionCounterMetadata, new Tag("config", configContent.getId())).inc();
+            throw e;
+        } finally {
+            closeHarvesterJobBuilders();
         }
-        flushHarvesterJobBuilders();
-        recordHarvestTaskQueue.commit();
-        if(itemsProcessed > 0) LOGGER.info("Processed {} items from {} queue in {} ms", itemsProcessed, configContent.getConsumerId(), stopWatch.getElapsedTime());
-        return itemsProcessed;
     }
 
     @Override
@@ -229,8 +278,7 @@ public class HarvestOperation implements AutoCloseable {
                 }
                 final MarcJSonCollection marcJSonCollection = getMarcJsonCollection(recordId, recordCollection);
                 final HarvesterRecord<MarcRecord> contentForRecord = toMarcXchangeCollection(marcJSonCollection);
-                getHarvesterJobBuilder(addiMetaData.submitterNumber())
-                        .addRecord(createAddiRecord(addiMetaData, contentForRecord.asBytes()));
+                addToJob(addiMetaData.submitterNumber(), createAddiRecord(addiMetaData, contentForRecord.asBytes()));
             }
         } catch (HarvesterNoContentException e) {
             LOGGER.info("Skipping 'No Content' record {}", e.getMessage());
@@ -248,11 +296,10 @@ public class HarvestOperation implements AutoCloseable {
                 recordHarvestTask.getAddiMetaData().withSubmitterNumber(DBC_LIBRARY_CATCH_ALL);
             }
 
-            getHarvesterJobBuilder(recordHarvestTask.getAddiMetaData().submitterNumber())
-                    .addRecord(
-                            createAddiRecord(recordHarvestTask.getAddiMetaData().withDiagnostic(
-                                            new Diagnostic(Diagnostic.Level.FATAL, errorMsg)),
-                                    recordData == null ? null : getRecordContent(recordData.getRecordId(), recordData)));
+            addToJob(recordHarvestTask.getAddiMetaData().submitterNumber(),
+                    createAddiRecord(recordHarvestTask.getAddiMetaData().withDiagnostic(
+                                    new Diagnostic(Diagnostic.Level.FATAL, errorMsg)),
+                            recordData == null ? null : getRecordContent(recordData.getRecordId(), recordData)));
 
             metricRegistry.counter(taskErrorCounterMetadata,
                     new Tag("config", config.getContent().getId())).inc();
@@ -265,9 +312,9 @@ public class HarvestOperation implements AutoCloseable {
         }
     }
 
-    RawRepo3Connector getRawRepoConnector(RRV3HarvesterConfig config, String workerKey)
+    RawRepo3Connector getRawRepoConnector(RRV3HarvesterConfig config, String consumerId)
             throws NullPointerException, IllegalArgumentException, IllegalStateException {
-        return new RawRepo3Connector(config.getContent().getResource(), workerKey);
+        return new RawRepo3Connector(config.getContent().getResource(), consumerId);
     }
 
     RecordServiceConnector getRawRepoRecordServiceConnector(String recordServiceUrl) {
@@ -304,7 +351,7 @@ public class HarvestOperation implements AutoCloseable {
                 .withAncestry(ancestry);
     }
 
-    RecordHarvestTaskQueue createRerunQueue() throws HarvesterException {
+    RecordHarvestTaskQueue createTaskQueue() throws HarvesterException {
         TaskQueue queue = makeTaskQueue(config, taskRepo);
         basedOnJob = queue.basedOnJob();
         return queue;
@@ -329,21 +376,6 @@ public class HarvestOperation implements AutoCloseable {
         } catch (NumberFormatException e) {
             throw new HarvesterInvalidRecordException(String.format(
                     "Record with ID %s has invalid 870* or 19000* agency ID in its enrichment trail '%s'", recordData.getRecordId(), enrichmentTrail));
-        }
-    }
-
-    void flushHarvesterJobBuilders() throws HarvesterException {
-        try {
-            for (Map.Entry<Integer, HarvesterJobBuilder> entry : harvesterJobBuilders.entrySet()) {
-                try {
-                    entry.getValue().build();
-                } catch (HarvesterException e) {
-                    LOGGER.error("Failed to flush HarvesterJobBuilder for {}", entry.getKey(), e);
-                    throw e;
-                }
-            }
-        } finally {
-            closeHarvesterJobBuilders();
         }
     }
 
@@ -424,7 +456,42 @@ public class HarvestOperation implements AutoCloseable {
     }
 
     private HarvesterJobBuilder getHarvesterJobBuilder(int agencyId) throws HarvesterException {
-        return harvesterJobBuilders.computeIfAbsent(agencyId, id -> harvesterJobBuilderFactory.newHarvesterJobBuilder(getJobSpecificationTemplate(id)));
+        return harvesterJobBuilders.computeIfAbsent(agencyId, id -> harvesterJobBuilderFactory.newHarvesterJobBuilder(getJobSpecificationTemplate(id), fence));
+    }
+
+    private void addToJob(int submitter, AddiRecord addiRecord) throws HarvesterException {
+        getHarvesterJobBuilder(submitter).addRecord(addiRecord);
+        jobSubmitters.computeIfAbsent(currentRecord, id -> new HashSet<>()).add(submitter);
+    }
+
+    private List<RecordIdDTO> createJobs() throws HarvesterException {
+        Set<Integer> created = new HashSet<>();
+        HarvesterException failure = null;
+        for (Map.Entry<Integer, HarvesterJobBuilder> entry : harvesterJobBuilders.entrySet()) {
+            try {
+                fence.check();
+                if (entry.getValue().build().isEmpty()) {
+                    throw new HarvesterException("No job was created for submitter " + entry.getKey());
+                }
+                created.add(entry.getKey());
+            } catch (HarvesterException e) {
+                LOGGER.error("Failed to create the job for {}", entry.getKey(), e);
+                failure = e;
+                break;
+            } catch (RuntimeException e) {
+                LOGGER.error("Failed to create the job for {}", entry.getKey(), e);
+                failure = new HarvesterException("Failed to create the job for " + entry.getKey(), e);
+                break;
+            }
+        }
+        List<RecordIdDTO> completed = jobSubmitters.entrySet().stream()
+                .filter(entry -> created.containsAll(entry.getValue()))
+                .map(Map.Entry::getKey)
+                .toList();
+        if (failure != null) {
+            throw new PartialBatchException(failure, completed);
+        }
+        return completed;
     }
 
     private void closeHarvesterJobBuilders() {

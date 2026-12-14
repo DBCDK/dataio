@@ -1,5 +1,6 @@
-package dk.dbc.dataio.harvester.rr.v3.queue;
+package dk.dbc.dataio.harvester.rr.v3;
 
+import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueIngest;
 import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueIngest.QueueSource;
 import dk.dbc.dataio.harvester.types.WorkerKey.Priority;
 import jakarta.ejb.AsyncResult;
@@ -21,8 +22,6 @@ import java.util.function.Predicate;
  */
 @Stateless
 public class HarvestQueueIngestRunner {
-    private static final String HARVESTER_MDC_KEY = "HARVESTER_ID";
-
     /**
      * Runs the ingest until a whole pass over the priorities takes no rows.
      *
@@ -38,11 +37,11 @@ public class HarvestQueueIngestRunner {
     @TransactionAttribute(TransactionAttributeType.NOT_SUPPORTED)
     public Future<Integer> run(String harvesterId, HarvestQueueIngest ingest, Map<Priority, QueueSource> sources,
                                Predicate<Integer> submitterSkip, BooleanSupplier keepGoing) throws SQLException {
-        MDC.put(HARVESTER_MDC_KEY, harvesterId);
+        MDC.put(LogContext.HARVESTER_ID, harvesterId);
         try {
             return new AsyncResult<>(ingest.run(sources, submitterSkip, keepGoing));
         } finally {
-            MDC.remove(HARVESTER_MDC_KEY);
+            MDC.remove(LogContext.HARVESTER_ID);
         }
     }
 }

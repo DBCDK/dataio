@@ -2,6 +2,7 @@ package dk.dbc.dataio.harvester.rr.v3;
 
 import dk.dbc.commons.addi.AddiRecord;
 import dk.dbc.dataio.commons.types.AddiMetaData;
+import dk.dbc.dataio.harvester.rr.v3.queue.Fence;
 import dk.dbc.dataio.harvester.types.HarvesterException;
 import dk.dbc.dataio.harvester.types.RRV3HarvesterConfig;
 import dk.dbc.dataio.harvester.utils.rawrepo.RawRepo3Connector;
@@ -31,6 +32,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static dk.dbc.dataio.harvester.rr.v3.HarvesterTestUtil.harvest;
 
 public class WorldCatHarvestOperationTest extends HarvestOperationTest {
     private final OcnRepo ocnRepo = mock(OcnRepo.class);
@@ -93,7 +95,7 @@ public class WorldCatHarvestOperationTest extends HarvestOperationTest {
     public void multipleHitsInOcnRepo_causesMultipleItemsToBeAddedToJob() throws HarvesterException {
         when(ocnRepo.lookupWorldCatEntity(any(WorldCatEntity.class))).thenReturn(Arrays.asList(worldCatEntity, worldCatEntity));
         final HarvestOperation harvestOperation = newHarvestOperation();
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         verify(harvesterJobBuilder, times(2)).addRecord(any(AddiRecord.class));
     }
@@ -119,7 +121,7 @@ public class WorldCatHarvestOperationTest extends HarvestOperationTest {
         try {
             return new WorldCatHarvestOperation("test:0", config, harvesterJobBuilderFactory, newTaskRepo(),
                     vipCoreConnection, connector, ocnRepo,
-                    rawRepoRecordServiceConnector, metricRegistry);
+                    rawRepoRecordServiceConnector, metricRegistry, Fence.NONE);
         } catch (SQLException | QueueException | ConfigurationException e) {
             throw new IllegalStateException(e);
         }

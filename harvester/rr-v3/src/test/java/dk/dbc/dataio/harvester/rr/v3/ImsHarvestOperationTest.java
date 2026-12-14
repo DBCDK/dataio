@@ -1,5 +1,6 @@
 package dk.dbc.dataio.harvester.rr.v3;
 
+import dk.dbc.dataio.harvester.rr.v3.queue.Fence;
 import dk.dbc.dataio.harvester.types.HarvesterException;
 import dk.dbc.dataio.harvester.types.RRV3HarvesterConfig;
 import dk.dbc.dataio.harvester.utils.holdingsitems.HoldingsItemsConnector;
@@ -33,6 +34,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static dk.dbc.dataio.harvester.rr.v3.HarvesterTestUtil.harvest;
 
 @SuppressWarnings("resource")
 public class ImsHarvestOperationTest extends HarvestOperationTest {
@@ -57,7 +59,7 @@ public class ImsHarvestOperationTest extends HarvestOperationTest {
     @Test
     public void execute_harvestedRecordHasNonDbcAndNonImsAgencyId_recordIsSkipped() throws HarvesterException, RecordServiceConnectorException {
         HarvestOperation harvestOperation = newHarvestOperation(rawRepo3Connector(new RecordIdDTO("bibliographicRecordId", 123456)));
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         verify(rawRepoRecordServiceConnector, times(0)).getRecordData(any(RecordIdDTO.class));
     }
@@ -73,7 +75,7 @@ public class ImsHarvestOperationTest extends HarvestOperationTest {
 //                .thenReturn(null);
 
         HarvestOperation harvestOperation = newHarvestOperation(rawRepoConnector);
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         verify(rawRepoRecordServiceConnector, times(2)).getRecordData(any(RecordIdDTO.class));
     }
@@ -102,7 +104,7 @@ public class ImsHarvestOperationTest extends HarvestOperationTest {
         when(rawRepoRecordServiceConnector.recordExists(anyInt(), anyString())).thenReturn(true);
 
         HarvestOperation harvestOperation = newHarvestOperation(rawRepoConnector);
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         verify(rawRepoRecordServiceConnector, times(2)).getRecordData(any(RecordIdDTO.class));
     }
@@ -115,7 +117,7 @@ public class ImsHarvestOperationTest extends HarvestOperationTest {
                 .thenReturn(IMS_LIBRARIES);
 
         HarvestOperation harvestOperation = newHarvestOperation(rawRepo3Connector(DBC_RECORD_ID));
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         verify(holdingsItemsConnector, times(1)).hasHoldings(DBC_RECORD_ID.getBibliographicRecordId(), IMS_LIBRARIES);
         verify(rawRepoRecordServiceConnector, times(8)).getRecordData(any(RecordIdDTO.class));
@@ -127,7 +129,7 @@ public class ImsHarvestOperationTest extends HarvestOperationTest {
                 .thenReturn(Set.of(123456));
 
         HarvestOperation harvestOperation = newHarvestOperation(rawRepo3Connector(DBC_RECORD_ID));
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         verify(holdingsItemsConnector, times(1)).hasHoldings(DBC_RECORD_ID.getBibliographicRecordId(), IMS_LIBRARIES);
         verify(rawRepoRecordServiceConnector, times(0)).getRecordData(any(RecordIdDTO.class));
@@ -169,7 +171,7 @@ public class ImsHarvestOperationTest extends HarvestOperationTest {
         try {
             return new ImsHarvestOperation("test:0", config, harvesterJobBuilderFactory, newTaskRepo(),
                     vipCoreConnection, connector, holdingsItemsConnector,
-                    rawRepoRecordServiceConnector, metricRegistry);
+                    rawRepoRecordServiceConnector, metricRegistry, Fence.NONE);
         } catch (QueueException | SQLException | ConfigurationException e) {
             throw new IllegalStateException(e);
         }

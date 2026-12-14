@@ -7,6 +7,7 @@ import dk.dbc.dataio.commons.types.Diagnostic;
 import dk.dbc.dataio.commons.types.JobSpecification;
 import dk.dbc.dataio.commons.utils.jobstore.MockedJobStoreServiceConnector;
 import dk.dbc.dataio.filestore.service.connector.MockedFileStoreServiceConnector;
+import dk.dbc.dataio.harvester.rr.v3.queue.Fence;
 import dk.dbc.dataio.harvester.task.TaskRepo;
 import dk.dbc.dataio.harvester.task.entity.HarvestTask;
 import dk.dbc.dataio.harvester.types.HarvesterException;
@@ -53,6 +54,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static dk.dbc.dataio.harvester.rr.v3.HarvesterTestUtil.harvest;
 
 public class HarvestOperationDatawellTest implements TempFiles {
     private static final Date QUEUED_TIME = new Date(1467277697583L); // 2016-06-30 11:08:17.583
@@ -200,7 +202,7 @@ public class HarvestOperationDatawellTest implements TempFiles {
                 .withLibraryRules(localLibraryRules));
 
         HarvestOperation harvestOperation = newHarvestOperation();
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         verifyHarvesterDataFiles();
         verifyJobSpecifications();
@@ -250,7 +252,7 @@ public class HarvestOperationDatawellTest implements TempFiles {
                 .withLibraryRules(new AddiMetaData.LibraryRules()));
 
         HarvestOperation harvestOperation = newHarvestOperation();
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         verifyHarvesterDataFiles();
         verifyJobSpecifications();
@@ -274,7 +276,7 @@ public class HarvestOperationDatawellTest implements TempFiles {
                 .withIncludeRelations(true)
                 .withIncludeLibraryRules(true);
         try {
-            return new HarvestOperation("test:0", config, harvesterJobBuilderFactory, newTaskRepo(), VIP_CORE_CONNECTION, rawRepo3Connector, RAW_REPO_RECORD_SERVICE_CONNECTOR, metricRegistry);
+            return new HarvestOperation("test:0", config, harvesterJobBuilderFactory, newTaskRepo(), VIP_CORE_CONNECTION, rawRepo3Connector, RAW_REPO_RECORD_SERVICE_CONNECTOR, metricRegistry, Fence.NONE);
         } catch (QueueException | SQLException | ConfigurationException e) {
             throw new IllegalStateException(e);
         }

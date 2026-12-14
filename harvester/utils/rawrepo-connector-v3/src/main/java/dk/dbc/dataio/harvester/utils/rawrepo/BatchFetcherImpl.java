@@ -22,16 +22,53 @@ public class BatchFetcherImpl<T> extends JobStatements<T> implements BatchFetche
         this.consumerId = consumerId;
     }
 
+    /**
+     * Takes up to limit jobs in one transaction and commits it when the consumer returns.
+     * <p>
+     * A consumer that throws a {@link RuntimeException} rolls the transaction back, so the jobs
+     * stay in the queue, and the method returns 0. A connection that comes in autocommit mode, as
+     * one from a non-XA data source outside a JTA transaction does, has autocommit turned off for
+     * the batch and turned on again once the transaction has ended. Without that, the delete that
+     * takes the jobs would commit before the consumer runs.
+     * </p>
+     *
+     * @param limit         maximum number of jobs to take
+     * @param batchConsumer receives the jobs taken, not called when there are none
+     * @return number of jobs taken, 0 when there were none or the consumer threw
+     * @throws SQLException on database failure
+     */
     @Override
     public int batch(int limit, Consumer<List<T>> batchConsumer) throws SQLException {
+        Objects.requireNonNull(batchConsumer);
         try {
             setupConnection();
-            return handle(limit, Objects.requireNonNull(batchConsumer));
-        } catch (RuntimeException e) {
-            connection.rollback();
-            return 0;
-        }  finally {
+            boolean autoCommit = connection.getAutoCommit();
+            if (autoCommit) {
+                connection.setAutoCommit(false);
+            }
+            try {
+                return handle(limit, batchConsumer);
+            } catch (RuntimeException e) {
+                connection.rollback();
+                return 0;
+            } catch (SQLException e) {
+                rollback(e);
+                throw e;
+            } finally {
+                if (autoCommit) {
+                    connection.setAutoCommit(true);
+                }
+            }
+        } finally {
             releaseConnection();
+        }
+    }
+
+    private void rollback(SQLException cause) {
+        try {
+            connection.rollback();
+        } catch (SQLException e) {
+            cause.addSuppressed(e);
         }
     }
 

@@ -13,6 +13,7 @@ import dk.dbc.dataio.jobstore.service.dependencytracking.DependencyTrackingServi
 import dk.dbc.dataio.jobstore.service.entity.ChunkEntity;
 import dk.dbc.dataio.jobstore.service.entity.JobEntity;
 import dk.dbc.dataio.jobstore.types.JobStoreException;
+import dk.dbc.dataio.jobstore.types.State;
 import org.junit.Assert;
 
 import jakarta.ejb.TransactionAttribute;
@@ -23,6 +24,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -783,6 +787,98 @@ public class JobGateIT extends AbstractJobStoreIT {
                 attribute.value(), is(TransactionAttributeType.REQUIRES_NEW));
     }
 
+    /**
+     * Blocks a termination chunk's nested gate work on a rescue that has not committed.
+     * <p>
+     * A termination chunk's acknowledgement opens the data chunk gates of every later job in its
+     * barrier scope, whatever their status. A data chunk behind the barrier sits in the processing
+     * half, since gates hold back only delivery, so the rescue can have just moved it from
+     * {@code READY_FOR_PROCESSING}. Were that move still uncommitted in the stale sweep's
+     * transaction, the nested acknowledgement would wait on it while the sweep waits on the nested
+     * call, which PostgreSQL cannot see as a cycle because one side of it is an EJB call. It would
+     * hang rather than deadlock, holding the scope's advisory lock and stalling every
+     * acknowledgement in the scope.
+     * <p>
+     * The test commits the rescue once the wait is shown, which the sweep could not do. The
+     * production guard is {@link #rescueChunksLeftReady_commitsInItsOwnTransaction}.
+     */
+    @org.junit.Test
+    public void rescueHeldOpenAcrossTheGateWork_blocksTheNestedReopening() throws Exception {
+        GatedBehindABarrier scenario = seedGatedDataChunkBehindAStaleTerminationChunk();
+
+        EntityManager rescueEm = entityManager.getEntityManagerFactory().createEntityManager();
+        EntityManager nestedEm = entityManager.getEntityManagerFactory().createEntityManager();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            rescueEm.getTransaction().begin();
+            assertThat("the rescue moved the gated data chunk",
+                    newJobSchedulerBean(newDependencyTrackingService(rescueEm), rescueEm).rescueChunksLeftReady(),
+                    is(new JobSchedulerBean.RescueCounts(0, 1)));
+
+            Future<?> acknowledgement = executor.submit(() -> runInTransaction(nestedEm,
+                    acknowledge(newDependencyTrackingService(nestedEm), nestedEm, scenario.earlierJobId(), 0)));
+
+            awaitRowLockWaiters(1);
+            assertThat("the nested gate work waits for the uncommitted rescue", acknowledgement.isDone(), is(false));
+
+            rescueEm.getTransaction().commit();
+            acknowledgement.get(30, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(30, TimeUnit.SECONDS);
+            rollbackAndClose(rescueEm);
+            rollbackAndClose(nestedEm);
+        }
+
+        assertThat("gate opened once the rescue committed", gateOpen(scenario.gatedDataChunk()), is(true));
+    }
+
+    /**
+     * Commits the stale sweep's rescue on its own, so the sweep holds no row locks by the time it
+     * nests a completion call whose gate work reaches a rescued row.
+     */
+    @org.junit.Test
+    public void rescueChunksLeftReady_commitsInItsOwnTransaction() throws Exception {
+        TransactionAttribute attribute = JobSchedulerBean.class
+                .getMethod("rescueChunksLeftReady").getAnnotation(TransactionAttribute.class);
+        assertThat("rescueChunksLeftReady declares a transaction attribute", attribute, is(notNullValue()));
+        assertThat(attribute.value(), is(TransactionAttributeType.REQUIRES_NEW));
+    }
+
+    /**
+     * Opens the rescued data chunk's gate from a termination chunk's nested gate work once the
+     * rescue has committed. Bounded by a timeout, since the failure this guards against is a hang.
+     */
+    @org.junit.Test
+    public void gateWorkAfterACommittedRescue_opensTheRescuedChunksGate() throws Exception {
+        GatedBehindABarrier scenario = seedGatedDataChunkBehindAStaleTerminationChunk();
+
+        EntityManager rescueEm = entityManager.getEntityManagerFactory().createEntityManager();
+        EntityManager nestedEm = entityManager.getEntityManagerFactory().createEntityManager();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            JobSchedulerBean.RescueCounts rescued = runInTransaction(rescueEm, () ->
+                    newJobSchedulerBean(newDependencyTrackingService(rescueEm), rescueEm).rescueChunksLeftReady());
+            assertThat("the rescue moved the gated data chunk", rescued, is(new JobSchedulerBean.RescueCounts(0, 1)));
+
+            executor.submit(() -> runInTransaction(nestedEm, () -> {
+                newJobSchedulerBean(newDependencyTrackingService(nestedEm), nestedEm).advanceCompletedChunk(
+                        new Chunk(scenario.earlierJobId(), 0, Chunk.Type.DELIVERED), State.Phase.DELIVERING);
+                return null;
+            })).get(30, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(30, TimeUnit.SECONDS);
+            rollbackAndClose(rescueEm);
+            rollbackAndClose(nestedEm);
+        }
+
+        assertThat("barrier lifted", terminationBarrierLifted(scenario.earlierJobId()), is(true));
+        assertThat("the later job's data chunk gate opened", gateOpen(scenario.gatedDataChunk()), is(true));
+        assertThat("and the chunk is left with the bulk submitter", trackingStatus(scenario.gatedDataChunk()),
+                is(ChunkSchedulingStatus.SCHEDULED_FOR_PROCESSING.value));
+    }
+
     private void markJobAsPartitioned(JobEntity job) throws JobStoreException {
         markJobAsPartitioned(job, entityManager);
     }
@@ -830,6 +926,45 @@ public class JobGateIT extends AbstractJobStoreIT {
     private void scheduleForDelivery(TrackingKey key) {
         persistenceContext.run(() -> newDependencyTrackingService()
                 .setStatus(key, ChunkSchedulingStatus.QUEUED_FOR_DELIVERY));
+    }
+
+    /**
+     * Holds the two jobs that set up the stale sweep hang. The earlier job's termination chunk is
+     * out for delivery, and the later job's data chunk is behind its barrier.
+     *
+     * @param earlierJobId   job whose termination chunk is in {@code QUEUED_FOR_DELIVERY}, at chunk id 0
+     * @param gatedDataChunk the later job's data chunk, gate closed
+     */
+    private record GatedBehindABarrier(int earlierJobId, TrackingKey gatedDataChunk) {
+    }
+
+    /**
+     * Seeds the earlier job with no data chunks and its termination chunk in
+     * {@code QUEUED_FOR_DELIVERY}, and the later job's data chunk with its gate closed and left in
+     * {@code READY_FOR_PROCESSING} long enough for the stale sweep's rescue to take it. The
+     * {@code lastmodified} is backdated straight in PostgreSQL, since no statement lets a caller set
+     * it.
+     */
+    private GatedBehindABarrier seedGatedDataChunkBehindAStaleTerminationChunk() throws Exception {
+        JobEntity earlier = newPersistedTerminationJob(SUBMITTER, 0);
+        markJobAsPartitioned(earlier);
+        scheduleForDelivery(new TrackingKey(earlier.getId(), 0));
+        JobEntity later = newPersistedTerminationJob(SUBMITTER, 1);
+        TrackingKey key = new TrackingKey(later.getId(), 0);
+        newPersistedChunkEntity(new ChunkEntity.Key(0, later.getId()));
+        persistenceContext.run(() -> newDependencyTrackingRepository().insert(key, SINK_ID, (int) SUBMITTER,
+                ChunkSchedulingStatus.READY_FOR_PROCESSING, Priority.NORMAL.getValue(), false));
+        try (Connection connection = newConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "update dependencytracking set lastmodified = ? where jobid = ? and chunkid = ?")) {
+            statement.setTimestamp(1, Timestamp.from(Instant.now().minus(Duration.ofMinutes(11))));
+            statement.setInt(2, key.getJobId());
+            statement.setInt(3, key.getChunkId());
+            statement.executeUpdate();
+            // newConnection() hands out a connection with auto-commit off.
+            connection.commit();
+        }
+        return new GatedBehindABarrier(earlier.getId(), key);
     }
 
     private JobSchedulerBean newJobSchedulerBean(DependencyTrackingService trackingService, EntityManager em) {

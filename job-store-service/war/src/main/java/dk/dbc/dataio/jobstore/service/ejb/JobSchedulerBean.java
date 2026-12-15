@@ -39,6 +39,7 @@ import org.eclipse.microprofile.metrics.annotation.Timed;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.Duration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +52,8 @@ import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.QUEUED_FO
 import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.QUEUED_FOR_PROCESSING;
 import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.READY_FOR_DELIVERY;
 import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.READY_FOR_PROCESSING;
+import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.SCHEDULED_FOR_DELIVERY;
+import static dk.dbc.dataio.jobstore.distributed.ChunkSchedulingStatus.SCHEDULED_FOR_PROCESSING;
 
 /**
  * Handles chunk scheduling as chunks pass through partitioning, processing and delivery phases.
@@ -366,27 +369,97 @@ public class JobSchedulerBean {
     }
 
     /**
+     * Moves chunks stuck in a {@code READY_*} status to the matching {@code SCHEDULED_*} status, so
+     * the bulk sweeps send them, in a transaction of its own.
+     * <p>
+     * A chunk is put in {@code READY_FOR_PROCESSING} or {@code READY_FOR_DELIVERY} by code that goes
+     * straight on to send it, so it normally stays there only for the length of that one send. If
+     * the send never happens or never finishes, for example because the instance was redeployed in
+     * between, the chunk stays in {@code READY_*} and nothing else picks it up, since the bulk
+     * sweeps read only the {@code SCHEDULED_*} statuses.
+     * <p>
+     * Validated in both cases, because each target has exactly one legal predecessor, which is the
+     * status the query selected on. That makes the write the precise guard against a chunk that
+     * moved on between the query and the write: unvalidated, the delivery side would push a chunk
+     * the sink already holds back to {@code SCHEDULED_FOR_DELIVERY} and the next sweep would deliver
+     * its items a second time.
+     * <p>
+     * The two timeouts answer different questions and are deliberately not the same number. Five
+     * minutes on the delivery side covers a real round trip to a sink. The processing side's attempt
+     * is an EJB asynchronous invocation made as the chunk's row commits, so it is milliseconds in
+     * health, and its timeout is set by the other risk instead: a large partitioning burst queues
+     * those invocations, and a sweep firing while they are still draining hands the same chunks to
+     * the bulk submitter, leaving every queued invocation to find its chunk already claimed. Ten
+     * minutes sits far above any backlog that queue plausibly holds, and still bounds a stranded
+     * chunk to minutes rather than to the hourly sweeps.
+     * <p>
+     * Commits before the stale sweep goes on to {@link #advanceCompletedChunk}, so the sweep's own
+     * transaction holds no row locks while it waits for that nested call. The nested gate writes
+     * reach rows of other jobs in the same barrier scope, a rescued row among them, and a nested
+     * write waiting on a row the sweep holds hangs rather than deadlocks, because PostgreSQL cannot
+     * see a wait that passes through an EJB call. Each rescue is a validated single-row status change
+     * that is correct on its own, so nothing is lost by committing it apart from the rest of the
+     * sweep.
+     *
+     * @return how many chunks were moved on each side, leaving out those that moved on before the
+     * write
+     */
+    @TransactionAttribute(TransactionAttributeType.REQUIRES_NEW)
+    public RescueCounts rescueChunksLeftReady() {
+        int delivery = rescue(READY_FOR_DELIVERY, Duration.ofMinutes(5), SCHEDULED_FOR_DELIVERY);
+        int processing = rescue(READY_FOR_PROCESSING, Duration.ofMinutes(10), SCHEDULED_FOR_PROCESSING);
+        return new RescueCounts(delivery, processing);
+    }
+
+    /**
+     * Counts the chunks {@link #rescueChunksLeftReady} moved.
+     *
+     * @param delivery   chunks moved from {@code READY_FOR_DELIVERY} to {@code SCHEDULED_FOR_DELIVERY}
+     * @param processing chunks moved from {@code READY_FOR_PROCESSING} to
+     *                   {@code SCHEDULED_FOR_PROCESSING}
+     */
+    public record RescueCounts(int delivery, int processing) {
+    }
+
+    /**
+     * Moves the chunks stale in one {@code READY_*} status to their {@code SCHEDULED_*} status.
+     *
+     * @param ready     status the chunks are stranded in
+     * @param staleFor  how long a chunk has to have been in that status
+     * @param scheduled status the sweep that dispatches reads
+     * @return how many chunks were moved, leaving out those that moved on before the write
+     */
+    private int rescue(ChunkSchedulingStatus ready, Duration staleFor, ChunkSchedulingStatus scheduled) {
+        int rescued = 0;
+        for (DependencyTrackingRO dt : dependencyTrackingService.getStaleDependencies(ready, staleFor)) {
+            if (dependencyTrackingService.setValidatedStatus(dt.getKey(), scheduled).isPresent()) {
+                rescued++;
+            }
+        }
+        return rescued;
+    }
+
+    /**
      * Runs a stale chunk's completion call again, in a transaction of its own.
      * <p>
      * The stale sweep re-drives every chunk whose phase has already finished, and both completion
      * calls write: one advances the scheduling row and dispatches, the other removes the row and
      * counts it against its job's gate. Run in the sweep's own transaction, one chunk that throws
-     * would roll back the whole sweep, including the rescue that ran before it, and no chunk would
-     * be resent. The same chunk is stale again a minute later, so the sweep would stay dead and
-     * nothing is watching it.
+     * would roll back the whole sweep, and no chunk would be resent. The same chunk is stale again a
+     * minute later, so the sweep would stay dead and nothing is watching it.
      * <p>
      * Its own transaction is what bounds a failure to the chunk that caused it, and the caller then
-     * only has to catch the exception. Safe against the sweep's uncommitted writes because the two
-     * touch disjoint rows, the rescue moving only the {@code READY_*} statuses and this only the
-     * {@code QUEUED_*} ones, and because nothing on either dispatch path locks a row it reads.
+     * only has to catch the exception.
      * <p>
-     * The completion call locks the chunk's row first, see
-     * {@link DependencyTrackingRepository#lockRow}. That lock never waits on the sweep that runs
-     * this call. The sweep's transaction holds only the {@code READY_*} rows it has rescued, which
-     * it has moved to {@code SCHEDULED_*}, and the chunks handed here come from its stale query on
-     * the {@code QUEUED_*} statuses, so the row locked here is never one the sweep holds. Were it
-     * one, the call would hang instead of failing, because PostgreSQL cannot see a wait that
-     * passes through an EJB call as a deadlock.
+     * The sweep that runs this holds no row locks while it waits for it, because
+     * {@link #rescueChunksLeftReady} commits before the sweep reads its stale chunks and the sweep
+     * writes nothing else until every nested call has returned. That is what keeps this call from
+     * waiting on its caller. The completion call locks the chunk's row first, see
+     * {@link DependencyTrackingRepository#lockRow}, and on the delivery side the gate work that
+     * follows writes gate columns on other rows of the barrier scope, other jobs' data chunks and
+     * termination rows whatever their status. Were any of those held by the sweep, the call would
+     * hang instead of failing, because PostgreSQL cannot see a wait that passes through an EJB call
+     * as a deadlock.
      *
      * @param chunk chunk to re-drive, typed for the phase it has finished
      * @param phase phase the chunk's row already reports finished

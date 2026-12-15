@@ -629,13 +629,16 @@ A callback that races nothing finds the row committed. The lock costs one primar
 A callback that races its own dispatch waits for that one chunk's dispatch transaction. Every
 dispatch path claims the row and sends in one short transaction per chunk.
 
-The stale sweep holds the `READY_*` rows it rescues until its transaction commits. A `READY_*` row
-has not been sent in its current attempt, so no reply for that attempt can exist. A callback for
-one of those rows is therefore a late reply to an earlier attempt, and it now waits for the sweep
-to commit instead of skipping the row at once. The gate sweep holds a scope's rows only for that
-scope's own short transaction, and a callback for a gated chunk would wait for it even without
-`lockRow`, since gates do not change status. No `lock_timeout` is set. `lockRow` is `@Timed`, so
-waits show in its metrics.
+Two sweeps also hold rows a callback can meet, and both hold them only briefly:
+
+- The stale sweep's rescue moves stuck `READY_*` rows to `SCHEDULED_*` in a short transaction of
+  its own. A callback for such a row is a late reply to an earlier send of the chunk, since a
+  chunk in `READY_*` has not been sent again yet. The callback waits until the rescue commits.
+- The gate sweep holds a scope's rows only for that scope's own short transaction. A callback for
+  a gated chunk would wait for it even without `lockRow`, because opening a gate does not change
+  the status.
+
+No `lock_timeout` is set. `lockRow` is `@Timed`, so waits show in its metrics.
 
 The lock waits only for a row another transaction has updated. A row inserted by an uncommitted
 transaction is invisible, so the callback finds no row and returns at once. Every chunk row is
@@ -655,10 +658,22 @@ under the advisory lock matches `NOT gate_open`, so the rows the two sides lock 
 processing callback takes neither the job row nor the advisory lock.
 
 The stale sweep runs a completion call in a nested `REQUIRES_NEW` transaction through
-`JobSchedulerBean.advanceCompletedChunk`. The sweep holds only the `READY_*` rows it has rescued,
-and the chunks it hands to the nested call come from its stale query on the `QUEUED_*` statuses, so
-the nested `lockRow` never asks for a row the sweep holds. If it did, the call would hang rather than
-fail, because PostgreSQL cannot see a wait through an EJB call as a deadlock.
+`JobSchedulerBean.advanceCompletedChunk`, and its own transaction holds no row locks while it waits
+for that call. The rescue of `READY_*` rows runs first in `JobSchedulerBean.rescueChunksLeftReady`,
+a `REQUIRES_NEW` transaction that commits before the sweep reads its stale chunks, and the sweep
+writes nothing else until every nested call has returned. If the sweep held a row the nested call
+needs, the call would hang rather than fail, because PostgreSQL cannot see a wait through an EJB
+call as a deadlock.
+
+The nested `lockRow` alone would be safe, since it locks only the stale `QUEUED_*` row it was
+handed. The gate work that follows on the delivery side is not confined to that row. A termination
+chunk's acknowledgement runs `openLaterDataChunkGates` over the data chunks of every later job in
+the scope and opens their termination rows, and a data chunk that completes its job's count opens
+that job's termination row. None of these writes filters on status, and a data chunk behind a
+barrier is in the processing half, where the rescue can just have moved it from
+`READY_FOR_PROCESSING`. A rescue still uncommitted in the sweep's transaction would leave the nested
+call waiting on it while holding the scope's advisory lock, which stalls every acknowledgement in
+that scope.
 
 What the lock does not cover: a dispatch that sends and then rolls back has still put the chunk on
 the queue, and the chunk is processed or delivered a second time. Closing that needs the JMS send to
@@ -699,7 +714,7 @@ successor at all, sit in the retry statement's own `WHERE` clause rather than in
   `if (Hazelcast.isSlave()) return;`, so the recovery work below happens once per cluster rather than
   once per instance. Those guards are deleted when the scheduler becomes a single-instance service.
 - **Recovery tasks** live in `AdminBean` (`rs` package):
-  - `updateStaleChunks()` (every minute) re-drives chunks left behind by crashes or lost JMS messages. Entries stale in `READY_FOR_PROCESSING` for more than 10 minutes are pushed to `SCHEDULED_FOR_PROCESSING` and entries stale in `READY_FOR_DELIVERY` for more than 5 minutes to `SCHEDULED_FOR_DELIVERY`, both with a validated status change so a chunk that moved on between the query and the write is left alone; entries stale in `QUEUED_FOR_DELIVERY` beyond 1 hour, and in `QUEUED_FOR_PROCESSING` beyond `PROCESSOR_TIMEOUT` (default `PT1H`), are dealt with in two steps. A chunk whose phase has already finished, which the chunk row's own state answers, has its completion call run again rather than being resent: `chunkProcessingDone` or `chunkDeliveringDone`, both idempotent and neither sending anything outside job-store, so this is attempted on every sweep with no limit. Each runs in its own transaction through `JobSchedulerBean.advanceCompletedChunk`, so a chunk that throws is logged at error and costs only itself rather than rolling back the sweep that would otherwise never complete again. Only a chunk whose work really is outstanding is resent, up to `CHUNK_RESEND_LIMIT` times per phase (default `3`), the count being cleared as the chunk enters the delivery half so that what processing spent is not charged to delivery, which bounds the duplicate traffic a resend puts on a processor or a sink that is down. A retry sets `lastmodified`, so a chunk becomes stale again only once that is older than the phase's timeout and the retries are already a timeout apart. A chunk that has used them all is logged at error once and counted in `dataio_chunks_retries_exhausted`: no sweep will touch it again, so its job cannot complete without an operator retransmitting it. It also maintains the per-sink stale-chunk metric. Reachable on demand at `POST dependency/stale_sweep`, which runs this and `sweepSinksWithParkedChunks` together, since an operator with a stranded chunk wants both. Each sweep's dispatch is asynchronous and runs in its own transaction, so a chunk the call rescues is sent shortly after it returns rather than during it.
+  - `updateStaleChunks()` (every minute) re-drives chunks left behind by crashes or lost JMS messages. Entries stale in `READY_FOR_PROCESSING` for more than 10 minutes are pushed to `SCHEDULED_FOR_PROCESSING` and entries stale in `READY_FOR_DELIVERY` for more than 5 minutes to `SCHEDULED_FOR_DELIVERY`, both with a validated status change so a chunk that moved on between the query and the write is left alone, and both in `JobSchedulerBean.rescueChunksLeftReady`, which commits on its own before the rest of the sweep runs; entries stale in `QUEUED_FOR_DELIVERY` beyond 1 hour, and in `QUEUED_FOR_PROCESSING` beyond `PROCESSOR_TIMEOUT` (default `PT1H`), are dealt with in two steps. A chunk whose phase has already finished, which the chunk row's own state answers, has its completion call run again rather than being resent: `chunkProcessingDone` or `chunkDeliveringDone`, both idempotent and neither sending anything outside job-store, so this is attempted on every sweep with no limit. Each runs in its own transaction through `JobSchedulerBean.advanceCompletedChunk`, so a chunk that throws is logged at error and costs only itself rather than rolling back the sweep that would otherwise never complete again. Only a chunk whose work really is outstanding is resent, up to `CHUNK_RESEND_LIMIT` times per phase (default `3`), the count being cleared as the chunk enters the delivery half so that what processing spent is not charged to delivery, which bounds the duplicate traffic a resend puts on a processor or a sink that is down. A retry sets `lastmodified`, so a chunk becomes stale again only once that is older than the phase's timeout and the retries are already a timeout apart. A chunk that has used them all is logged at error once and counted in `dataio_chunks_retries_exhausted`: no sweep will touch it again, so its job cannot complete without an operator retransmitting it. It also maintains the per-sink stale-chunk metric. Reachable on demand at `POST dependency/stale_sweep`, which runs this and `sweepSinksWithParkedChunks` together, since an operator with a stranded chunk wants both. Each sweep's dispatch is asynchronous, so the call does not wait for any chunk to be sent, and a chunk may go out before or after the response.
 
     A chunk that gets stuck is also reported where that happens. `chunkProcessingDone` and `chunkDeliveringDone` both classify the row as `lockRow` found it when their status change matches nothing. A dispatch in flight has committed or rolled back by then, so the status is final. On the processing side, a row that is gone or already in the delivery half is a duplicate, logged at info, and a row still in the processing half is a chunk nothing will move on. A row in the processing half is either a dispatch that sent the chunk and rolled back, or a late result from an attempt the stale sweep has superseded. On the delivery side, a row that is gone is a duplicate, logged at info. A row in `SCHEDULED_FOR_DELIVERY` usually belongs to an attempt the stale sweep has superseded, but it is also what a bulk dispatch leaves when it sends the chunk and then rolls back, and the row cannot tell the two apart, so it is logged at info as the common cause. A row in `QUEUED_FOR_DELIVERY` cannot be found there while the delete runs under the lock. A row in `READY_FOR_DELIVERY` or the processing half means a direct dispatch sent the chunk and then rolled back, so the chunk will be delivered twice. That rollback usually returns the row to the processing half, since the direct delivery dispatch runs inside the processing callback's transaction. The rescue or the stale sweep sends the chunk again, so it is logged at warning and not counted. The cases that leave a chunk behind, a row still in the processing half on the processing side and a row still in `QUEUED_FOR_DELIVERY` on the delivery side, are logged at warning with the status the row holds and counted in `dataio_stuck_chunks`, tagged `state=processing` or `state=delivering`.
 

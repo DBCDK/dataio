@@ -254,6 +254,20 @@ class HarvestQueueRepositoryIT {
     }
 
     @Test
+    void countPendingStopsAtLimitAndCountsPerConfigAndPriority() throws SQLException {
+        ingest(Priority.LOW, T0, X, Y, Z);
+        ingest(Priority.HIGH, T0, W);
+        ingest(OTHER_CONFIG, Priority.LOW, T0, X, Y);
+        try (Connection connection = transaction()) {
+            assertThat("stopped at limit", repository.countPending(connection, CONFIG, Priority.LOW, 2), is(2));
+            assertThat("below limit", repository.countPending(connection, CONFIG, Priority.LOW, 10), is(3));
+            assertThat("other priority", repository.countPending(connection, CONFIG, Priority.HIGH, 10), is(1));
+            assertThat("other config", repository.countPending(connection, OTHER_CONFIG, Priority.LOW, 10), is(2));
+            assertThat("nothing pending", repository.countPending(connection, CONFIG, Priority.MEDIUM, 10), is(0));
+        }
+    }
+
+    @Test
     void methodsRejectAutocommitConnection() throws SQLException {
         try (Connection connection = PG.createConnection()) {
             assertThrows(IllegalStateException.class,
@@ -262,6 +276,8 @@ class HarvestQueueRepositoryIT {
                     () -> repository.lock(connection, CONFIG, Priority.LOW, 10));
             assertThrows(IllegalStateException.class,
                     () -> repository.complete(connection, CONFIG, List.of()));
+            assertThrows(IllegalStateException.class,
+                    () -> repository.countPending(connection, CONFIG, Priority.LOW, 10));
         }
     }
 

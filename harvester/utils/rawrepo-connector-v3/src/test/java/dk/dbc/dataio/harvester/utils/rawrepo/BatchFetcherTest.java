@@ -75,6 +75,43 @@ public class BatchFetcherTest {
         Assertions.assertEquals(values.length, fetcher.batch(5, list -> {}), "All elements should be remaining");
     }
 
+    @Test
+    void batchCommitsOnConnectionThatStartsInAutocommit() throws SQLException {
+        String[] values = {"one", "two", "three"};
+        queue("test", values);
+        BatchFetcher<String> fetcher = new BatchFetcherImpl<>("test", autocommitHarvester());
+
+        Assertions.assertEquals(values.length, fetcher.batch(5, list -> {}), "All elements should be taken");
+        Assertions.assertEquals(0, fetcher.batch(5, list -> {}), "There should be no remaining elements");
+    }
+
+    @Test
+    void batchRollsBackOnConnectionThatStartsInAutocommit() throws SQLException {
+        String[] values = {"one", "two", "three"};
+        queue("test", values);
+        BatchFetcher<String> fetcher = new BatchFetcherImpl<>("test", autocommitHarvester());
+
+        int count = fetcher.batch(5, list -> {
+            throw new IllegalStateException("Consumer failed");
+        });
+
+        Assertions.assertEquals(0, count, "We should have gotten no elements");
+        Assertions.assertEquals(values.length, fetcher.batch(5, list -> {}), "All elements should be remaining");
+    }
+
+    /**
+     * Creates a harvester whose connections start in autocommit mode, as RawRepo3Connector's do
+     * outside a JTA transaction.
+     */
+    private static BasicHarvester<String> autocommitHarvester() {
+        return new BasicHarvester<>(Settings.defaults(List.of("consumer1"), STORAGE_ABSTRACTION), PG.datasource()) {
+            @Override
+            protected Connection getConnection() throws SQLException {
+                return PG.datasource().getConnection();
+            }
+        };
+    }
+
     private void queue(String queueName, String... jobs) throws SQLException {
         try (Connection connection = PG.createConnection();
              PreparedStatement stmt = connection.prepareStatement("INSERT INTO queue(consumer, job) VALUES(?, ?)")) {

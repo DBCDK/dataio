@@ -96,6 +96,12 @@ public class HarvestQueueRepository {
             USING deleted d
             WHERE (l.config_id, l.bib_id, l.agency_id) = (d.config_id, d.bib_id, d.agency_id)""";
 
+    private static final String COUNT_PENDING = """
+            SELECT count(*) FROM (
+                SELECT 1 FROM harvest_record
+                WHERE config_id = ? AND priority = ?
+                LIMIT ?) pending""";
+
     private static final List<Priority> HIGHEST_PRIORITY_FIRST = List.of(Priority.HIGH, Priority.MEDIUM, Priority.LOW);
 
     /**
@@ -258,6 +264,34 @@ public class HarvestQueueRepository {
                     records.stream().map(LockedRecord::seq).toArray()));
             complete.setLong(4, configId);
             return complete.executeUpdate();
+        }
+    }
+
+    /**
+     * Counts the pending records of one priority, stopping at limit.
+     * <p>
+     * The count reads harvest_record_pending only as far as the limit, so its cost does not grow
+     * with the number of pending records beyond it.
+     * </p>
+     *
+     * @param connection connection with an open transaction
+     * @param configId   id of the harvester config
+     * @param priority   priority of the records to count
+     * @param limit      highest count of interest
+     * @return number of pending records, at most limit
+     * @throws SQLException on database failure
+     */
+    public int countPending(Connection connection, long configId, Priority priority, int limit)
+            throws SQLException {
+        requireTransaction(connection);
+        try (PreparedStatement count = connection.prepareStatement(COUNT_PENDING)) {
+            count.setLong(1, configId);
+            count.setShort(2, toColumnValue(priority));
+            count.setInt(3, limit);
+            try (ResultSet rs = count.executeQuery()) {
+                rs.next();
+                return rs.getInt(1);
+            }
         }
     }
 

@@ -34,6 +34,7 @@ import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -56,8 +57,9 @@ import java.util.stream.Collectors;
  * </ul>
  * <p>
  * The queue runs continue until they find no more work, until their config is disabled, or until
- * the instance shuts down. A config whose queue run failed is held back for 30 seconds before its
- * next run of that kind. A failed harvest task run is started again on the next tick.
+ * the instance shuts down. A config whose queue run failed or could not be started is held back
+ * for 30 seconds before its next run of that kind. A harvest task run that failed or could not be
+ * started is started again on the next tick.
  * </p>
  * <p>
  * Harvest tasks wait for the high priority records of their config, because job-store partitions
@@ -65,6 +67,26 @@ import java.util.stream.Collectors;
  * before the job of a high priority record would hold that job back. A record counts as pending
  * until its jobs are created, so a harvest task waits until those jobs exist. A harvest task run
  * that is already going when high priority records arrive runs to its end.
+ * </p>
+ * <p>
+ * All three kinds are {@code @Asynchronous} EJB methods and run on the EJB container's thread
+ * pool. A config has at most one run of each kind at a time, so it uses at most three threads,
+ * and the number of configs bounds the threads the runs take. The Dockerfile of the harvester
+ * lets that pool grow with the runs, since Payara's default runs at most 16 at once, and explains
+ * the settings. A run the full pool rejects counts as one that could not be started.
+ * </p>
+ * <p>
+ * On shutdown the queue runs stop before their next ingest batch or process batch. A batch still
+ * running when the instance stops is rolled back when its connection closes. Its records stay
+ * pending and are fetched again, also those whose jobs it had created, and the order in which
+ * record versions reach job-store holds.
+ * </p>
+ * <p>
+ * A process batch locks at most the config's batch size of records, capped by
+ * {@code PROCESS_MAX_BATCH_SIZE}. The config is edited outside the harvester, and the cap bounds
+ * how long a batch holds its transaction and locks and how large its jobs get. A batch size above
+ * the cap is logged as a warning when the config's batch size goes above the cap or changes to
+ * another value above it.
  * </p>
  */
 @Singleton
@@ -104,6 +126,10 @@ public class ScheduledHarvestBean {
     @ConfigProperty(name = "INGEST_RECHECK_INTERVAL", defaultValue = "PT10S")
     Duration ingestRecheckInterval;
 
+    @Inject
+    @ConfigProperty(name = "PROCESS_MAX_BATCH_SIZE", defaultValue = "10000")
+    int processMaxBatchSize;
+
     final ConfigRuns ingestRuns = new ConfigRuns("Harvest queue ingest", QUEUE_RETRY_DELAY);
     final ConfigRuns processRuns = new ConfigRuns("Harvest queue processing", QUEUE_RETRY_DELAY);
     final ConfigRuns taskRuns = new ConfigRuns("Harvest task", Duration.ZERO);
@@ -113,6 +139,7 @@ public class ScheduledHarvestBean {
     // count again before the recheck interval has passed.
     private final Map<Long, HarvestQueueIngest> ingests = new HashMap<>();
     private final Map<ConnectorKey, QueueSource> queueSources = new HashMap<>();
+    private final Map<Long, Integer> batchSizesAboveCap = new ConcurrentHashMap<>();
     private volatile Map<Long, RRV3HarvesterConfig> activeConfigs = Map.of();
     private volatile boolean stopping;
 
@@ -226,9 +253,43 @@ public class ScheduledHarvestBean {
         long configId = config.getId();
         Supplier<RRV3HarvesterConfig> current = () -> activeConfigs.getOrDefault(configId, config);
         HarvestQueueProcess processing = new HarvestQueueProcess(configId, dataSource, repository,
-                () -> current.get().getContent().getBatchSize());
+                () -> processBatchSize(current.get()));
         return processRunner.run(config.getContent().getId(), current, processing,
                 () -> !stopping && activeConfigs.containsKey(configId));
+    }
+
+    /**
+     * Returns the number of records a process batch of the config locks at most, which is the
+     * config's batch size capped by {@code PROCESS_MAX_BATCH_SIZE}, and logs a warning when the
+     * config's batch size goes above the cap or changes to another value above it.
+     *
+     * @param config harvester config, as it is when the batch starts
+     * @return maximum number of records in the batch
+     */
+    int processBatchSize(RRV3HarvesterConfig config) {
+        int batchSize = config.getContent().getBatchSize();
+        if (batchSize <= processMaxBatchSize) {
+            batchSizesAboveCap.remove(config.getId());
+            return batchSize;
+        }
+        if (isNewBatchSizeAboveCap(config.getId(), batchSize)) {
+            LOGGER.warn("Config {} has batch size {}, process batches are capped at PROCESS_MAX_BATCH_SIZE {}",
+                    config.getContent().getId(), batchSize, processMaxBatchSize);
+        }
+        return processMaxBatchSize;
+    }
+
+    /**
+     * Remembers a batch size above the cap for the config and tells whether it differs from the
+     * one remembered before.
+     *
+     * @param configId  id of the harvester config
+     * @param batchSize batch size of the config, above the cap
+     * @return true if the config had no batch size above the cap before, or another one
+     */
+    boolean isNewBatchSizeAboveCap(long configId, int batchSize) {
+        Integer previous = batchSizesAboveCap.put(configId, batchSize);
+        return previous == null || previous != batchSize;
     }
 
     private static Predicate<Integer> submitterSkip(RRV3HarvesterConfig.Content content) {

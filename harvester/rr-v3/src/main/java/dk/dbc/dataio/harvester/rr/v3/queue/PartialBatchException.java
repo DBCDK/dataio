@@ -6,15 +6,17 @@ import dk.dbc.rawrepo.dto.RecordIdDTO;
 import java.util.List;
 
 /**
- * Tells that a batch stopped creating jobs after a failure, and which of its records had all their
- * jobs created before it stopped.
+ * Tells that a batch stopped creating jobs after a failure, which of its records had all their
+ * jobs created before it stopped, and how many jobs were created.
  */
 public class PartialBatchException extends HarvesterException {
     private final transient List<RecordIdDTO> completed;
+    private final int jobsCreated;
 
-    public PartialBatchException(HarvesterException cause, List<RecordIdDTO> completed) {
+    public PartialBatchException(HarvesterException cause, List<RecordIdDTO> completed, int jobsCreated) {
         super(cause.getMessage(), cause);
         this.completed = List.copyOf(completed);
+        this.jobsCreated = jobsCreated;
     }
 
     /**
@@ -24,5 +26,14 @@ public class PartialBatchException extends HarvesterException {
      */
     public List<RecordIdDTO> completed() {
         return completed;
+    }
+
+    /**
+     * Returns the number of jobs created before the failure.
+     *
+     * @return number of jobs created
+     */
+    public int jobsCreated() {
+        return jobsCreated;
     }
 }

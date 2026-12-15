@@ -19,6 +19,7 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -87,7 +88,7 @@ class HarvestQueueRepositoryIT {
     @Test
     void ingestMergesRowsOfOneRecordAcrossQueues() throws SQLException {
         assertThat("distinct records", ingest(Priority.LOW, T0.plusSeconds(10), X, X), is(1));
-        ingest(Priority.HIGH, T0.plusSeconds(30), X);
+        assertThat("already pending", ingest(Priority.HIGH, T0.plusSeconds(30), X), is(0));
 
         Row row = read(CONFIG, X);
         assertThat("priority", row.priority(), is(1));
@@ -268,6 +269,30 @@ class HarvestQueueRepositoryIT {
     }
 
     @Test
+    void ingestCountsTheRecordsThatBecamePending() throws SQLException {
+        ingest(Priority.LOW, T0, X);
+
+        assertThat("one new, one pending", ingest(Priority.LOW, T0, X, Y), is(1));
+        completeAll(CONFIG, Priority.LOW);
+        assertThat("pending again after completion", ingest(Priority.LOW, T0, X), is(1));
+    }
+
+    @Test
+    void oldestPendingIsPerConfigAndPriority() throws SQLException {
+        ingest(Priority.LOW, T0.plusSeconds(20), X);
+        ingest(Priority.LOW, T0.plusSeconds(10), Y);
+        ingest(Priority.HIGH, T0, Z);
+        ingest(OTHER_CONFIG, Priority.LOW, T0, W);
+        try (Connection connection = transaction()) {
+            assertThat("oldest low", repository.oldestPending(connection, CONFIG, Priority.LOW),
+                    is(Optional.of(T0.plusSeconds(10))));
+            assertThat("oldest high", repository.oldestPending(connection, CONFIG, Priority.HIGH), is(Optional.of(T0)));
+            assertThat("nothing pending", repository.oldestPending(connection, CONFIG, Priority.MEDIUM),
+                    is(Optional.empty()));
+        }
+    }
+
+    @Test
     void methodsRejectAutocommitConnection() throws SQLException {
         try (Connection connection = PG.createConnection()) {
             assertThrows(IllegalStateException.class,
@@ -278,6 +303,8 @@ class HarvestQueueRepositoryIT {
                     () -> repository.complete(connection, CONFIG, List.of()));
             assertThrows(IllegalStateException.class,
                     () -> repository.countPending(connection, CONFIG, Priority.LOW, 10));
+            assertThrows(IllegalStateException.class,
+                    () -> repository.oldestPending(connection, CONFIG, Priority.LOW));
         }
     }
 

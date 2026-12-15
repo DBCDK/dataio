@@ -82,6 +82,17 @@ class ConfigRuns {
     }
 
     /**
+     * Tells whether the config has a run in progress, as far as the last collection of ended runs
+     * knows.
+     *
+     * @param configId id of the harvester config
+     * @return true if a run of the config is in progress
+     */
+    boolean running(long configId) {
+        return runs.containsKey(configId);
+    }
+
+    /**
      * Records the run started for the config.
      *
      * @param configId id of the harvester config

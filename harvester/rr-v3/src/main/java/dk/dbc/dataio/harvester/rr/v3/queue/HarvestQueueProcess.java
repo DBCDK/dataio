@@ -3,6 +3,7 @@ package dk.dbc.dataio.harvester.rr.v3.queue;
 import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueRepository.LockedBatch;
 import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueRepository.LockedRecord;
 import dk.dbc.dataio.harvester.types.HarvesterException;
+import dk.dbc.dataio.harvester.types.WorkerKey.Priority;
 import dk.dbc.rawrepo.dto.RecordIdDTO;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -11,6 +12,7 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +38,10 @@ import java.util.stream.Collectors;
  * {@code SELECT 1} in the batch's transaction. The check fails when the database has ended the
  * session, and with it the locks, so the batch stops before it creates another job.
  * </p>
+ * <p>
+ * Every batch reports the duration of its lock statement, holds its records in the rows in flight
+ * until it has committed or rolled back, and reports locks found lost.
+ * </p>
  */
 public class HarvestQueueProcess {
     private static final Logger LOGGER = LoggerFactory.getLogger(HarvestQueueProcess.class);
@@ -44,6 +50,7 @@ public class HarvestQueueProcess {
     private final DataSource dataSource;
     private final HarvestQueueRepository repository;
     private final IntSupplier batchSize;
+    private final HarvestQueueMetrics.Recorder metrics;
 
     /**
      * Creates the processing of the harvest queue of a harvester config.
@@ -52,13 +59,15 @@ public class HarvestQueueProcess {
      * @param dataSource non-XA data source of the harvest queue
      * @param repository harvest queue statements
      * @param batchSize  read before every batch, the maximum number of records it locks
+     * @param metrics    metrics of the config
      */
     public HarvestQueueProcess(long configId, DataSource dataSource, HarvestQueueRepository repository,
-                             IntSupplier batchSize) {
+                               IntSupplier batchSize, HarvestQueueMetrics.Recorder metrics) {
         this.configId = configId;
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
         this.repository = Objects.requireNonNull(repository, "repository");
         this.batchSize = Objects.requireNonNull(batchSize, "batchSize");
+        this.metrics = Objects.requireNonNull(metrics, "metrics");
     }
 
     /**
@@ -86,14 +95,21 @@ public class HarvestQueueProcess {
     private OptionalInt runBatch(BatchWork work) throws SQLException, HarvesterException {
         HarvesterException failure = null;
         int completed;
+        Priority heldPriority = null;
+        int held = 0;
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
+                long lockStart = System.nanoTime();
                 Optional<LockedBatch> batch = repository.lockHighestPriority(connection, configId, batchSize.getAsInt());
+                metrics.lockDuration(Duration.ofNanos(System.nanoTime() - lockStart));
                 if (batch.isEmpty()) {
                     connection.rollback();
                     return OptionalInt.empty();
                 }
+                heldPriority = batch.get().priority();
+                held = batch.get().records().size();
+                metrics.rowsLocked(heldPriority, held);
                 Map<RecordIdDTO, LockedRecord> locked = batch.get().records().stream()
                         .collect(Collectors.toMap(LockedRecord::recordId, Function.identity(),
                                 (first, second) -> first, LinkedHashMap::new));
@@ -101,6 +117,9 @@ public class HarvestQueueProcess {
                 try {
                     done = work.process(List.copyOf(locked.keySet()), () -> checkSession(connection));
                 } catch (PartialBatchException e) {
+                    if (e.getCause() instanceof LocksLostException) {
+                        metrics.locksLost(e.jobsCreated() > 0);
+                    }
                     done = e.completed();
                     failure = e;
                 }
@@ -115,11 +134,19 @@ public class HarvestQueueProcess {
                 LOGGER.info("Batch of {} {} records for config {} completed {}",
                         locked.size(), batch.get().priority(), configId, completed);
             } catch (SQLException | RuntimeException e) {
+                // Work that fails before it creates a job may throw the fence's exception as it is
+                if (e instanceof LocksLostException) {
+                    metrics.locksLost(false);
+                }
                 if (failure != null) {
                     e.addSuppressed(failure);
                 }
                 rollback(connection, e);
                 throw e;
+            }
+        } finally {
+            if (heldPriority != null) {
+                metrics.rowsReleased(heldPriority, held);
             }
         }
         if (failure != null) {
@@ -132,7 +159,7 @@ public class HarvestQueueProcess {
         try (Statement statement = connection.createStatement()) {
             statement.execute("SELECT 1");
         } catch (SQLException e) {
-            throw new HarvesterException("The batch transaction is gone, its locks may be released", e);
+            throw new LocksLostException("The batch transaction is gone, its locks may be released", e);
         }
     }
 

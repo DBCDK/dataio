@@ -102,6 +102,10 @@ public class HarvestQueueRepository {
                 WHERE config_id = ? AND priority = ?
                 LIMIT ?) pending""";
 
+    private static final String OLDEST_PENDING = """
+            SELECT min(first_queued) FROM harvest_record
+            WHERE config_id = ? AND priority = ?""";
+
     private static final List<Priority> HIGHEST_PRIORITY_FIRST = List.of(Priority.HIGH, Priority.MEDIUM, Priority.LOW);
 
     /**
@@ -122,7 +126,8 @@ public class HarvestQueueRepository {
      * @param priority   priority of the queue the records were taken from
      * @param ingested   time of the ingest, which orders pending records within a priority
      * @param recordIds  ids of the queued records, duplicates allowed
-     * @return number of records added or updated
+     * @return number of records that became pending, which leaves out the records already pending
+     * and the duplicates in recordIds
      * @throws SQLException on database failure
      */
     public int ingest(Connection connection, long configId, Priority priority, Instant ingested,
@@ -145,9 +150,10 @@ public class HarvestQueueRepository {
             insertLocks.setLong(1, configId);
             insertLocks.setArray(2, connection.createArrayOf("text", bibIds(distinct)));
             insertLocks.setArray(3, connection.createArrayOf("int4", agencyIds(distinct)));
-            insertLocks.executeUpdate();
+            // A record has a harvest_lock row exactly while it is pending, so the rows inserted
+            // here are the records that became pending
+            return insertLocks.executeUpdate();
         }
-        return distinct.size();
     }
 
     /**
@@ -291,6 +297,32 @@ public class HarvestQueueRepository {
             try (ResultSet rs = count.executeQuery()) {
                 rs.next();
                 return rs.getInt(1);
+            }
+        }
+    }
+
+    /**
+     * Returns the oldest ingest time of the pending records of one priority.
+     * <p>
+     * The time is read from the head of harvest_record_pending, so its cost does not grow with the
+     * number of pending records.
+     * </p>
+     *
+     * @param connection connection with an open transaction
+     * @param configId   id of the harvester config
+     * @param priority   priority of the records
+     * @return oldest ingest time, or empty if no record of the priority is pending
+     * @throws SQLException on database failure
+     */
+    public Optional<Instant> oldestPending(Connection connection, long configId, Priority priority)
+            throws SQLException {
+        requireTransaction(connection);
+        try (PreparedStatement oldest = connection.prepareStatement(OLDEST_PENDING)) {
+            oldest.setLong(1, configId);
+            oldest.setShort(2, toColumnValue(priority));
+            try (ResultSet rs = oldest.executeQuery()) {
+                rs.next();
+                return Optional.ofNullable(rs.getObject(1, OffsetDateTime.class)).map(OffsetDateTime::toInstant);
             }
         }
     }

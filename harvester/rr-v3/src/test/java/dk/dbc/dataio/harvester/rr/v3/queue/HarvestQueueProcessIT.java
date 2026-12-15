@@ -15,11 +15,13 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.function.UnaryOperator;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
@@ -27,6 +29,14 @@ import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 @Timeout(value = 60, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
 class HarvestQueueProcessIT {
@@ -36,6 +46,7 @@ class HarvestQueueProcessIT {
 
     private final HarvestQueueRepository repository = new HarvestQueueRepository();
     private final List<List<String>> batches = new ArrayList<>();
+    private final HarvestQueueMetrics.Recorder metrics = mock(HarvestQueueMetrics.Recorder.class);
 
     @BeforeAll
     static void migrate() {
@@ -106,7 +117,7 @@ class HarvestQueueProcessIT {
         ingest(Priority.LOW, id("a"), id("b"));
         BatchWork work = (recordIds, fence) -> {
             record(recordIds);
-            throw new PartialBatchException(new HarvesterException("job-store unavailable"), List.of(id("a")));
+            throw new PartialBatchException(new HarvesterException("job-store unavailable"), List.of(id("a")), 1);
         };
 
         assertThrows(PartialBatchException.class, () -> processing(10).run(work, () -> true));
@@ -140,6 +151,64 @@ class HarvestQueueProcessIT {
 
         assertThat("pending", pendingBibIds(), contains("a"));
         assertThat("lockable by the next batch", processing(10).run(completingAll(), () -> true), is(1));
+        verify(metrics).locksLost(false);
+    }
+
+    @Test
+    void lockedRowsAreHeldUntilTheBatchEnds() throws SQLException {
+        ingest(Priority.LOW, id("a"), id("b"), id("c"));
+
+        processing(10).run(checkingHeld(recordIds -> recordIds.subList(0, 1)), batchesAllowed(1));
+        verify(metrics).rowsReleased(Priority.LOW, 3);
+        clearInvocations(metrics);
+        processing(10).run(checkingHeld(recordIds -> List.of()), batchesAllowed(1));
+        verify(metrics).rowsReleased(Priority.LOW, 2);
+        clearInvocations(metrics);
+        assertThrows(HarvesterException.class, () -> processing(10).run(checkingHeld(recordIds -> {
+            throw new HarvesterException("tmp file unavailable");
+        }), batchesAllowed(1)));
+        verify(metrics).rowsReleased(Priority.LOW, 2);
+    }
+
+    @Test
+    void everyLockStatementIsTimed() throws SQLException {
+        ingest(Priority.LOW, id("a"));
+
+        processing(10).run(completingAll(), () -> true);
+
+        verify(metrics, times(2)).lockDuration(any(Duration.class));
+    }
+
+    @Test
+    void locksLostAfterAJobAreCounted() throws SQLException {
+        ingest(Priority.LOW, id("a"));
+
+        assertThrows(Exception.class, () -> processing(10).run(losingLocksAfterJobs(1), () -> true));
+
+        verify(metrics).locksLost(true);
+        verify(metrics, never()).locksLost(false);
+    }
+
+    @Test
+    void locksLostBeforeAnyJobAreCountedApart() throws SQLException {
+        ingest(Priority.LOW, id("a"));
+
+        assertThrows(Exception.class, () -> processing(10).run(losingLocksAfterJobs(0), () -> true));
+
+        verify(metrics).locksLost(false);
+        verify(metrics, never()).locksLost(true);
+    }
+
+    @Test
+    void otherFailureCountsNoLostLocks() throws SQLException {
+        ingest(Priority.LOW, id("a"));
+        BatchWork work = (recordIds, fence) -> {
+            throw new PartialBatchException(new HarvesterException("job-store unavailable"), List.of(), 1);
+        };
+
+        assertThrows(PartialBatchException.class, () -> processing(10).run(work, () -> true));
+
+        verify(metrics, never()).locksLost(anyBoolean());
     }
 
     @Test
@@ -169,7 +238,36 @@ class HarvestQueueProcessIT {
     }
 
     private HarvestQueueProcess processing(int batchSize) {
-        return new HarvestQueueProcess(CONFIG, PG.datasource(), repository, () -> batchSize);
+        return new HarvestQueueProcess(CONFIG, PG.datasource(), repository, () -> batchSize, metrics);
+    }
+
+    /**
+     * Returns work that checks that its records are counted as locked and not yet released, and
+     * then returns what the given function returns for them.
+     */
+    private BatchWork checkingHeld(UnaryOperator<List<RecordIdDTO>> result) {
+        return (recordIds, fence) -> {
+            verify(metrics).rowsLocked(Priority.LOW, recordIds.size());
+            verify(metrics, never()).rowsReleased(any(), anyInt());
+            return result.apply(recordIds);
+        };
+    }
+
+    /**
+     * Returns work that passes the fence, loses the batch's session and then fails the fence, as
+     * HarvestOperation does, reporting the given number of jobs created before.
+     */
+    private static BatchWork losingLocksAfterJobs(int jobsCreated) {
+        return (recordIds, fence) -> {
+            fence.check();
+            terminateIdleInTransactionSessions();
+            try {
+                fence.check();
+            } catch (LocksLostException e) {
+                throw new PartialBatchException(e, List.of(), jobsCreated);
+            }
+            return recordIds;
+        };
     }
 
     private BatchWork completingAll() {

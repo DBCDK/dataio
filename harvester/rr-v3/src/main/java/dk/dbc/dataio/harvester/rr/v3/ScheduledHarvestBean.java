@@ -3,6 +3,7 @@ package dk.dbc.dataio.harvester.rr.v3;
 import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueProcess;
 import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueIngest;
 import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueIngest.QueueSource;
+import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueMetrics;
 import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueRepository;
 import dk.dbc.dataio.harvester.types.RRV3HarvesterConfig;
 import dk.dbc.dataio.harvester.types.SubmitterFilter;
@@ -21,6 +22,8 @@ import jakarta.ejb.TimerConfig;
 import jakarta.ejb.TimerService;
 import jakarta.inject.Inject;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
+import org.eclipse.microprofile.metrics.MetricRegistry;
+import org.eclipse.microprofile.metrics.annotation.RegistryType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,6 +35,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -82,6 +86,11 @@ import java.util.stream.Collectors;
  * record versions reach job-store holds.
  * </p>
  * <p>
+ * The pending gauges of a config read the ingest kept for it, and are registered under the
+ * config's name. Once a config is disabled or renamed and has no ingest or process run going, its
+ * gauges are removed, so no stale value stays.
+ * </p>
+ * <p>
  * A process batch locks at most the config's batch size of records, capped by
  * {@code PROCESS_MAX_BATCH_SIZE}. The config is edited outside the harvester, and the cap bounds
  * how long a batch holds its transaction and locks and how large its jobs get. A batch size above
@@ -115,6 +124,10 @@ public class ScheduledHarvestBean {
     HarvestTaskRunner taskRunner;
 
     @Inject
+    @RegistryType(type = MetricRegistry.Type.APPLICATION)
+    MetricRegistry metricRegistry;
+
+    @Inject
     @ConfigProperty(name = "INGEST_BATCH_SIZE", defaultValue = "10000")
     int ingestBatchSize;
 
@@ -135,9 +148,10 @@ public class ScheduledHarvestBean {
     final ConfigRuns taskRuns = new ConfigRuns("Harvest task", Duration.ZERO);
 
     HarvestQueueRepository repository = new HarvestQueueRepository();
+    HarvestQueueMetrics queueMetrics;
     // Kept across runs, as each holds the last pending count per priority, so a new run does not
-    // count again before the recheck interval has passed.
-    private final Map<Long, HarvestQueueIngest> ingests = new HashMap<>();
+    // count again before the recheck interval has passed, and the pending gauges read it.
+    private final Map<Long, KeptIngest> ingests = new HashMap<>();
     private final Map<ConnectorKey, QueueSource> queueSources = new HashMap<>();
     private final Map<Long, Integer> batchSizesAboveCap = new ConcurrentHashMap<>();
     private volatile Map<Long, RRV3HarvesterConfig> activeConfigs = Map.of();
@@ -145,6 +159,7 @@ public class ScheduledHarvestBean {
 
     @PostConstruct
     public void start() {
+        queueMetrics = new HarvestQueueMetrics(metricRegistry, Clock.systemUTC());
         ScheduleExpression everyFiveSeconds = new ScheduleExpression().second("*/5").minute("*").hour("*");
         TimerConfig timerConfig = new TimerConfig();
         timerConfig.setPersistent(false);
@@ -174,6 +189,7 @@ public class ScheduledHarvestBean {
         List<RRV3HarvesterConfig> active = configs.get();
         activeConfigs = active.stream()
                 .collect(Collectors.toUnmodifiableMap(RRV3HarvesterConfig::getId, Function.identity()));
+        dropStaleIngests();
         for (RRV3HarvesterConfig config : active) {
             if (ingestRuns.mayStart(config.getId(), now)) {
                 try {
@@ -231,12 +247,29 @@ public class ScheduledHarvestBean {
         return new RawRepo3Connector(resource, workerKey)::dequeue;
     }
 
+    /**
+     * Forgets the kept ingest of a config that is no longer active, or whose name changed, and
+     * removes its gauges, once the config has no ingest or process run going. A
+     * config still active gets a new ingest and new gauges when its next ingest run starts.
+     */
+    private void dropStaleIngests() {
+        Iterator<Map.Entry<Long, KeptIngest>> iterator = ingests.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<Long, KeptIngest> kept = iterator.next();
+            long configId = kept.getKey();
+            RRV3HarvesterConfig config = activeConfigs.get(configId);
+            boolean stale = config == null || !kept.getValue().name().equals(config.getContent().getId());
+            if (stale && !ingestRuns.running(configId) && !processRuns.running(configId)) {
+                queueMetrics.unregister(kept.getValue().name());
+                iterator.remove();
+            }
+        }
+    }
+
     private Future<Integer> startIngest(RRV3HarvesterConfig config) throws SQLException {
         long configId = config.getId();
         RRV3HarvesterConfig.Content content = config.getContent();
-        HarvestQueueIngest ingest = ingests.computeIfAbsent(configId, id -> new HarvestQueueIngest(id, dataSource,
-                repository, new HarvestQueueIngest.Settings(ingestBatchSize, ingestPendingLimit, ingestRecheckInterval),
-                Clock.systemUTC()));
+        HarvestQueueIngest ingest = ingests.computeIfAbsent(configId, id -> keepIngest(id, content)).ingest();
         List<Priority> priorities = content.priorities();
         List<String> workerKeys = content.workerKeys();
         Map<Priority, QueueSource> sources = new EnumMap<>(Priority.class);
@@ -253,9 +286,17 @@ public class ScheduledHarvestBean {
         long configId = config.getId();
         Supplier<RRV3HarvesterConfig> current = () -> activeConfigs.getOrDefault(configId, config);
         HarvestQueueProcess processing = new HarvestQueueProcess(configId, dataSource, repository,
-                () -> processBatchSize(current.get()));
+                () -> processBatchSize(current.get()), queueMetrics.recorderFor(config.getContent().getId()));
         return processRunner.run(config.getContent().getId(), current, processing,
                 () -> !stopping && activeConfigs.containsKey(configId));
+    }
+
+    private KeptIngest keepIngest(long configId, RRV3HarvesterConfig.Content content) {
+        HarvestQueueIngest ingest = new HarvestQueueIngest(configId, dataSource, repository,
+                new HarvestQueueIngest.Settings(ingestBatchSize, ingestPendingLimit, ingestRecheckInterval),
+                Clock.systemUTC(), queueMetrics.recorderFor(content.getId()));
+        queueMetrics.registerPending(content.getId(), ingest, content.priorities());
+        return new KeptIngest(content.getId(), ingest);
     }
 
     /**
@@ -301,5 +342,11 @@ public class ScheduledHarvestBean {
     }
 
     private record ConnectorKey(String resource, String workerKey) {
+    }
+
+    /**
+     * Holds the ingest kept for a config, with the name its gauges are registered under.
+     */
+    private record KeptIngest(String name, HarvestQueueIngest ingest) {
     }
 }

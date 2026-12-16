@@ -111,7 +111,6 @@ public class HarvesterBean extends AbstractHarvesterBean<HarvesterBean, Periodic
             case DAILY_PROOFING -> DailyProofingHarvestOperation::new;
             case SUBJECT_PROOFING -> SubjectProofingHarvestOperation::new;
             case STANDARD_WITH_HOLDINGS -> RecordsWithoutHoldingsHarvestOperation::new;
-            case STANDARD_WITHOUT_EXPANSION -> RecordsWithoutExpansionHarvestOperation::new;
             case HAS_COVER_PAGE -> HasCoverHarvestOperation::new;
             default -> HarvestOperation::new;
         };

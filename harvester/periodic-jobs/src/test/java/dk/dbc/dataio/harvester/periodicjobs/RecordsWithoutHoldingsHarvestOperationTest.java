@@ -155,6 +155,25 @@ public class RecordsWithoutHoldingsHarvestOperationTest extends HarvestOperation
     }
 
     @Test
+    void addiRecordConfigWithoutOve_FetchesWithoutExpansion() throws HarvesterException, RecordServiceConnectorException {
+        RecordIdDTO recordId = new RecordIdDTO("id1", 870970);
+        when(holdingsItemsConnector.hasAnyHoldings(eq("id1"), eq(PeriodicJobsHarvesterConfig.OVE_AGENCY_IDS)))
+                .thenReturn(false);
+
+        new RecordsWithoutHoldingsHarvestOperation.RecordFetcher(
+                recordId, recordServiceConnector, holdingsItemsConnector, configWithoutOve)
+                .call();
+
+        verify(recordServiceConnector).getRecordDataCollection(
+                eq(new RecordIdDTO("id1", 191919)),
+                eq(new RecordServiceConnector.Params()
+                        .withUseParentAgency(true)
+                        .withExcludeAutRecords(false)
+                        .withAllowDeleted(true)
+                        .withExpand(false)));
+    }
+
+    @Test
     public void addiRecordConfigWithoutOve_IgnoresSubmitterHoldings() throws RecordServiceConnectorException, HarvesterException, JSONBException {
         Instant creationTime = Instant.now();
         final String trackingId = "-trackingId-";

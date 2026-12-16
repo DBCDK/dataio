@@ -154,6 +154,9 @@ public class ScheduledHarvestBean {
     private final Map<Long, KeptIngest> ingests = new HashMap<>();
     private final Map<ConnectorKey, QueueSource> queueSources = new HashMap<>();
     private final Map<Long, Integer> batchSizesAboveCap = new ConcurrentHashMap<>();
+    // Replaced by a new unmodifiable map on every tick and never changed, so volatile publishes it
+    // safely. https://sonarqube.dbc.dk/coding_rules?open=java%3AS3077&rule_key=java%3AS3077
+    @SuppressWarnings("java:S3077")
     private volatile Map<Long, RRV3HarvesterConfig> activeConfigs = Map.of();
     private volatile boolean stopping;
 

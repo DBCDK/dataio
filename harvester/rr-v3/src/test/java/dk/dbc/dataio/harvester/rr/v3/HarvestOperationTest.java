@@ -52,6 +52,7 @@ import static dk.dbc.commons.testutil.Assert.isThrowing;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.CoreMatchers.notNullValue;
+import static org.hamcrest.CoreMatchers.nullValue;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -535,6 +536,68 @@ public class  HarvestOperationTest {
                 new Tag("config", HarvesterTestUtil.getRRHarvesterConfig().getContent().getId()));
     }
 
+    @Test
+    void executeNextTask_noTask_returnsZero() throws HarvesterException {
+        int processed = taskOperation(null, HarvesterTestUtil.getRRHarvesterConfig()).executeNextTask();
+
+        assertThat("processed", processed, is(0));
+        verify(entityManager, never()).remove(any());
+    }
+
+    @Test
+    void executeNextTask_taskWithoutUsableRecords_removesTheTask() throws HarvesterException {
+        HarvestTask task = new HarvestTask();
+        task.setRecords(List.of(new AddiMetaData().withBibliographicRecordId("noSubmitter")));
+
+        int processed = taskOperation(task).executeNextTask();
+
+        assertThat("processed", processed, is(0));
+        verify(harvesterJobBuilderFactory, never()).newHarvesterJobBuilder(any(JobSpecification.class), any(Fence.class));
+        verify(entityManager).remove(task);
+    }
+
+    @Test
+    void executeNextTask_taskBasedOnJob_setsPreviousJobIdInAncestry() throws HarvesterException {
+        HarvestTask task = harvestTask("a");
+        task.setBasedOnJob(42);
+
+        taskOperation(task).executeNextTask();
+
+        assertThat("previous job id", capturedJobSpecification().getAncestry().getPreviousJobId(), is(42));
+    }
+
+    @Test
+    void executeNextTask_taskNotBasedOnJob_leavesPreviousJobIdUnset() throws HarvesterException {
+        HarvestTask task = harvestTask("a");
+
+        taskOperation(task).executeNextTask();
+
+        assertThat("previous job id", capturedJobSpecification().getAncestry().getPreviousJobId(), is(nullValue()));
+    }
+
+    @Test
+    void executeNextTask_dbcCommunityRecord_countsTheDbcLibraryTask() throws HarvesterException {
+        HarvestTask task = new HarvestTask();
+        task.setRecords(List.of(new AddiMetaData().withBibliographicRecordId("a").withSubmitterNumber(870970)));
+
+        int processed = taskOperation(task).executeNextTask();
+
+        assertThat("processed", processed, is(2));
+    }
+
+    @Test
+    void executeNextTask_moreRecordsThanBatchSize_processesAllRecords() throws HarvesterException {
+        HarvestTask task = harvestTask("a", "b");
+        RRV3HarvesterConfig config = HarvesterTestUtil.getRRHarvesterConfig(
+                HarvesterTestUtil.getRRHarvestConfigContent().withBatchSize(1));
+
+        int processed = taskOperation(task, config).executeNextTask();
+
+        assertThat("processed", processed, is(2));
+        verify(harvesterJobBuilder, times(2)).addRecord(any(AddiRecord.class));
+        verify(entityManager).remove(task);
+    }
+
     private static HarvestTask harvestTask(String... bibliographicRecordIds) {
         HarvestTask task = new HarvestTask();
         task.setRecords(Stream.of(bibliographicRecordIds)
@@ -543,13 +606,23 @@ public class  HarvestOperationTest {
         return task;
     }
 
+    private JobSpecification capturedJobSpecification() {
+        ArgumentCaptor<JobSpecification> captor = ArgumentCaptor.forClass(JobSpecification.class);
+        verify(harvesterJobBuilderFactory).newHarvesterJobBuilder(captor.capture(), any(Fence.class));
+        return captor.getValue();
+    }
+
     private HarvestOperation taskOperation(HarvestTask task) {
+        return taskOperation(task, HarvesterTestUtil.getRRHarvesterConfig());
+    }
+
+    private HarvestOperation taskOperation(HarvestTask task, RRV3HarvesterConfig config) {
         try {
-            return new HarvestOperation("test:0", HarvesterTestUtil.getRRHarvesterConfig(), harvesterJobBuilderFactory,
+            return new HarvestOperation("test:0", config, harvesterJobBuilderFactory,
                     new TaskRepo(entityManager) {
                         @Override
                         public Optional<HarvestTask> findNextHarvestTask(long configId) {
-                            return Optional.of(task);
+                            return Optional.ofNullable(task);
                         }
                     }, VIP_CORE_CONNECTION, rawRepoConnector, rawRepoRecordServiceConnector, metricRegistry, Fence.NONE);
         } catch (QueueException | SQLException | ConfigurationException e) {
@@ -573,16 +646,7 @@ public class  HarvestOperationTest {
         try {
             return new HarvestOperation("test:0", config, harvesterJobBuilderFactory,
                     newTaskRepo(), VIP_CORE_CONNECTION,
-                    rawRepoConnector, rawRepoRecordServiceConnector, metricRegistry, Fence.NONE) {
-                @Override
-                protected TaskQueue makeTaskQueue(RRV3HarvesterConfig config, TaskRepo taskRepo) {
-                    return new TaskQueue(config, taskRepo) {
-                        @Override
-                        public void commit() {
-                        }
-                    };
-                }
-            };
+                    rawRepoConnector, rawRepoRecordServiceConnector, metricRegistry, Fence.NONE);
         } catch (QueueException | SQLException | ConfigurationException e) {
             throw new IllegalStateException(e);
         }

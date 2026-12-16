@@ -15,6 +15,10 @@ import java.util.concurrent.Future;
  * Keeps track of the runs of one kind that the harvest schedule has started, at most one per
  * harvester config, and holds a config back for a delay after its run failed.
  * <p>
+ * The runs of one kind take at most one thread per config on the EJB container's thread pool.
+ * The Dockerfile of the harvester sizes that pool on this bound.
+ * </p>
+ * <p>
  * Not thread safe. {@link ScheduledHarvestBean} uses it only from its timeout method.
  * </p>
  */

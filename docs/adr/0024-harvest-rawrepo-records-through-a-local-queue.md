@@ -188,5 +188,6 @@ can still let a newer job overtake an older one. Closing it would need job-store
 A pooler in front of the tasks database must use session or transaction mode. Statement mode would
 release the batch locks after the lock statement.
 
-The cutover stops harvesting for the length of one deploy. A rollback has to drain or requeue the
-local table, because its pending rows are already deleted from rawrepo.
+The cutover stops harvesting for the length of one deploy. There is no rollback to a version
+without the local queue, problems are fixed forward. Going back would lose the pending rows, which
+are already deleted from rawrepo.

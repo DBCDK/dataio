@@ -18,6 +18,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.function.BooleanSupplier;
@@ -27,6 +28,7 @@ import java.util.function.Supplier;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -65,6 +67,7 @@ class ScheduledHarvestBeanTest {
         bean.taskRunner = taskRunner;
         bean.configs = new HarvesterConfigurationBean();
         bean.configs.flowStoreServiceConnectorBean = flowStoreServiceConnectorBean;
+        bean.processMaxBatchSize = 100;
         stubRuns(new CompletableFuture<>());
     }
 
@@ -212,6 +215,54 @@ class ScheduledHarvestBeanTest {
         verify(connection).setAutoCommit(false);
         verify(connection).rollback();
         verify(connection).close();
+    }
+
+    @Test
+    void processBatchSizeIsTheConfigsBelowTheCap() {
+        assertThat(bean.processBatchSize(configWithBatchSize(60)), is(60));
+    }
+
+    @Test
+    void processBatchSizeIsTheCapAboveIt() {
+        RRV3HarvesterConfig config = configWithBatchSize(500);
+
+        assertThat("batch size", bean.processBatchSize(config), is(100));
+        assertThat("already warned", bean.isNewBatchSizeAboveCap(config.getId(), 500), is(false));
+    }
+
+    @Test
+    void processingLocksBatchesOfTheCappedSize() throws Exception {
+        RRV3HarvesterConfig config = configWithBatchSize(500);
+        when(flowStore.findEnabledHarvesterConfigsByType(RRV3HarvesterConfig.class)).thenReturn(List.of(config));
+        when(repository.lockHighestPriority(any(), eq(config.getId()), anyInt())).thenReturn(Optional.empty());
+        bean.scheduleHarvests();
+        ArgumentCaptor<HarvestQueueProcess> processing = ArgumentCaptor.forClass(HarvestQueueProcess.class);
+        verify(processRunner).run(anyString(), any(), processing.capture(), any());
+
+        processing.getValue().run((recordIds, fence) -> List.of(), () -> true);
+
+        verify(repository).lockHighestPriority(any(), eq(config.getId()), eq(100));
+    }
+
+    @Test
+    void batchSizeAboveTheCapIsNewOncePerValue() {
+        assertThat("first", bean.isNewBatchSizeAboveCap(1, 500), is(true));
+        assertThat("same value again", bean.isNewBatchSizeAboveCap(1, 500), is(false));
+        assertThat("other value", bean.isNewBatchSizeAboveCap(1, 600), is(true));
+        assertThat("other config", bean.isNewBatchSizeAboveCap(2, 600), is(true));
+    }
+
+    @Test
+    void batchSizeAboveTheCapIsNewAgainAfterGoingBelowIt() {
+        RRV3HarvesterConfig config = configWithBatchSize(500);
+        bean.processBatchSize(config);
+        bean.processBatchSize(configWithBatchSize(60));
+
+        assertThat(bean.isNewBatchSizeAboveCap(config.getId(), 500), is(true));
+    }
+
+    private static RRV3HarvesterConfig configWithBatchSize(int batchSize) {
+        return HarvesterTestUtil.getRRHarvesterConfig(HarvesterTestUtil.getRRHarvestConfigContent().withBatchSize(batchSize));
     }
 
     private void stubRuns(Future<Integer> run) throws Exception {

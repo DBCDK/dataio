@@ -8,6 +8,7 @@ import dk.dbc.dataio.commons.types.JobSpecification;
 import dk.dbc.dataio.commons.utils.jobstore.JobStoreServiceConnector;
 import dk.dbc.dataio.filestore.service.connector.FileStoreServiceConnector;
 import dk.dbc.dataio.harvester.rr.v3.queue.Fence;
+import dk.dbc.dataio.harvester.rr.v3.queue.LocksLostException;
 import dk.dbc.dataio.harvester.rr.v3.queue.PartialBatchException;
 import dk.dbc.dataio.harvester.task.TaskRepo;
 import dk.dbc.dataio.harvester.types.HarvesterException;
@@ -47,9 +48,11 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -106,6 +109,7 @@ class HarvestOperationBatchTest {
                 () -> operation.executeBatch(List.of(A, B, C)));
 
         assertThat("completed", failure.completed(), contains(C));
+        assertThat("jobs created", failure.jobsCreated(), is(1));
         verify(jobBuilders.get(1)).build();
         verify(jobBuilders.get(3), never()).build();
     }
@@ -168,8 +172,23 @@ class HarvestOperationBatchTest {
                 () -> operation().executeBatch(List.of(A, B)));
 
         assertThat("completed", failure.completed(), is(empty()));
+        assertThat("jobs created", failure.jobsCreated(), is(0));
         verify(jobBuilders.get(1), never()).build();
         verify(jobBuilders.get(2), never()).build();
+    }
+
+    @Test
+    void locksLostAfterAJobAreTheCauseOfTheFailure() throws HarvesterException {
+        submittersPerBibId.put("a", List.of(1));
+        submittersPerBibId.put("b", List.of(2));
+        LocksLostException lost = new LocksLostException("Session gone", new SQLException("terminated"));
+        doNothing().doThrow(lost).when(fence).check();
+
+        PartialBatchException failure = assertThrows(PartialBatchException.class,
+                () -> operation().executeBatch(List.of(A, B)));
+
+        assertThat("cause", failure.getCause(), is(sameInstance(lost)));
+        assertThat("jobs created", failure.jobsCreated(), is(1));
     }
 
     @Test

@@ -9,9 +9,11 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -41,6 +43,10 @@ import java.util.function.Predicate;
  * what the instances ingest within one interval. Keep one instance per config across runs. An
  * instance is not safe for concurrent runs.
  * </p>
+ * <p>
+ * Each count also reads the oldest ingest time of the priority. The last count and that time can
+ * be read from any thread, for the metrics of the config.
+ * </p>
  */
 public class HarvestQueueIngest {
     private static final List<Priority> HIGHEST_PRIORITY_FIRST = List.of(Priority.HIGH, Priority.MEDIUM, Priority.LOW);
@@ -50,7 +56,8 @@ public class HarvestQueueIngest {
     private final HarvestQueueRepository repository;
     private final Settings settings;
     private final Clock clock;
-    private final Map<Priority, LastCount> lastCounts = new EnumMap<>(Priority.class);
+    private final HarvestQueueMetrics.Recorder metrics;
+    private final Map<Priority, LastCount> lastCounts = new ConcurrentHashMap<>();
 
     /**
      * Creates the ingest of one harvester config.
@@ -60,14 +67,41 @@ public class HarvestQueueIngest {
      * @param repository repository of the pending records
      * @param settings   ingest settings
      * @param clock      clock giving the ingest time and the time of the counts
+     * @param metrics    metrics of the config
      */
     public HarvestQueueIngest(long configId, DataSource dataSource, HarvestQueueRepository repository,
-                              Settings settings, Clock clock) {
+                              Settings settings, Clock clock, HarvestQueueMetrics.Recorder metrics) {
         this.configId = configId;
         this.dataSource = dataSource;
         this.repository = repository;
         this.settings = settings;
         this.clock = clock;
+        this.metrics = metrics;
+    }
+
+    /**
+     * Returns the last count of the pending records of a priority, which stops at the pending
+     * limit.
+     *
+     * @param priority priority of the records
+     * @return last count, or empty if the priority has not been counted yet
+     */
+    public OptionalInt pending(Priority priority) {
+        LastCount lastCount = lastCounts.get(priority);
+        return lastCount == null ? OptionalInt.empty() : OptionalInt.of(lastCount.pending);
+    }
+
+    /**
+     * Returns the oldest ingest time of the pending records of a priority, read with the last
+     * count.
+     *
+     * @param priority priority of the records
+     * @return oldest ingest time, or empty if nothing was pending or the priority has not been
+     * counted yet
+     */
+    public Optional<Instant> oldestPending(Priority priority) {
+        LastCount lastCount = lastCounts.get(priority);
+        return lastCount == null ? Optional.empty() : Optional.ofNullable(lastCount.oldest);
     }
 
     /**
@@ -118,7 +152,9 @@ public class HarvestQueueIngest {
                     .filter(recordId -> !submitterSkip.test(recordId.getAgencyId()))
                     .toList();
             try {
-                lastCounts.get(priority).addIngested(store(priority, kept));
+                int added = store(priority, kept);
+                lastCounts.get(priority).addIngested((int) kept.stream().distinct().count());
+                metrics.merged(priority, kept.size() - added);
             } catch (SQLException | RuntimeException e) {
                 failure[0] = e;
                 throw new IllegalStateException("Ingest into the tasks database failed", e);
@@ -140,9 +176,9 @@ public class HarvestQueueIngest {
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
-                int stored = repository.ingest(connection, configId, priority, clock.instant(), recordIds);
+                int added = repository.ingest(connection, configId, priority, clock.instant(), recordIds);
                 connection.commit();
-                return stored;
+                return added;
             } catch (SQLException | RuntimeException e) {
                 rollback(connection, e);
                 throw e;
@@ -154,17 +190,18 @@ public class HarvestQueueIngest {
         LastCount lastCount = lastCounts.get(priority);
         Instant now = clock.instant();
         if (lastCount == null || lastCount.isDue(now, settings.recheckInterval())) {
-            lastCount = new LastCount(countPending(priority), now);
+            lastCount = count(priority, now);
             lastCounts.put(priority, lastCount);
         }
         return lastCount.pending + lastCount.ingestedSince < settings.pendingLimit();
     }
 
-    private int countPending(Priority priority) throws SQLException {
+    private LastCount count(Priority priority, Instant now) throws SQLException {
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
-                return repository.countPending(connection, configId, priority, settings.pendingLimit());
+                return new LastCount(repository.countPending(connection, configId, priority, settings.pendingLimit()),
+                        repository.oldestPending(connection, configId, priority).orElse(null), now);
             } finally {
                 connection.rollback();
             }
@@ -207,7 +244,8 @@ public class HarvestQueueIngest {
     }
 
     /**
-     * Holds the last count of the pending records of one priority, when it ran, and the records
+     * Holds the last count of the pending records of one priority, their oldest ingest time, when
+     * the count ran, and the records
      * this instance has ingested for the priority since. {@code mayIngest} puts one in place for a
      * priority before its first ingest batch and replaces it with a new count once the recheck
      * interval has passed. The records ingested since are committed before they are added, so the
@@ -215,11 +253,14 @@ public class HarvestQueueIngest {
      */
     private static final class LastCount {
         private final int pending;
+        // null when nothing was pending
+        private final Instant oldest;
         private final Instant countedAt;
         private long ingestedSince;
 
-        private LastCount(int pending, Instant countedAt) {
+        private LastCount(int pending, Instant oldest, Instant countedAt) {
             this.pending = pending;
+            this.oldest = oldest;
             this.countedAt = countedAt;
         }
 

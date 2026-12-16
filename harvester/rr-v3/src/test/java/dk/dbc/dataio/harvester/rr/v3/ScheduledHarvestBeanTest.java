@@ -6,9 +6,16 @@ import dk.dbc.dataio.common.utils.flowstore.ejb.FlowStoreServiceConnectorBean;
 import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueProcess;
 import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueIngest;
 import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueIngest.QueueSource;
+import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueMetrics;
 import dk.dbc.dataio.harvester.rr.v3.queue.HarvestQueueRepository;
 import dk.dbc.dataio.harvester.types.RRV3HarvesterConfig;
 import dk.dbc.dataio.harvester.types.WorkerKey.Priority;
+import org.eclipse.microprofile.metrics.Metadata;
+import org.eclipse.microprofile.metrics.MetricFilter;
+import org.eclipse.microprofile.metrics.MetricID;
+import org.eclipse.microprofile.metrics.MetricRegistry;
+import org.eclipse.microprofile.metrics.Tag;
+import org.eclipse.microprofile.metrics.Timer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -16,6 +23,7 @@ import org.mockito.ArgumentCaptor;
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Clock;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -47,6 +55,7 @@ class ScheduledHarvestBeanTest {
     private final HarvestQueueProcessRunner processRunner = mock(HarvestQueueProcessRunner.class);
     private final HarvestTaskRunner taskRunner = mock(HarvestTaskRunner.class);
     private final HarvestQueueRepository repository = mock(HarvestQueueRepository.class);
+    private final MetricRegistry registry = mock(MetricRegistry.class);
     private ScheduledHarvestBean bean;
 
     @BeforeEach
@@ -68,6 +77,8 @@ class ScheduledHarvestBeanTest {
         bean.configs = new HarvesterConfigurationBean();
         bean.configs.flowStoreServiceConnectorBean = flowStoreServiceConnectorBean;
         bean.processMaxBatchSize = 100;
+        bean.queueMetrics = new HarvestQueueMetrics(registry, Clock.systemUTC());
+        when(registry.timer(any(Metadata.class), any(Tag[].class))).thenReturn(mock(Timer.class));
         stubRuns(new CompletableFuture<>());
     }
 
@@ -263,6 +274,66 @@ class ScheduledHarvestBeanTest {
 
     private static RRV3HarvesterConfig configWithBatchSize(int batchSize) {
         return HarvesterTestUtil.getRRHarvesterConfig(HarvesterTestUtil.getRRHarvestConfigContent().withBatchSize(batchSize));
+    }
+
+    @Test
+    void pendingGaugesAreRegisteredUnderTheConfigName() throws Exception {
+        bean.scheduleHarvests();
+
+        verify(registry).gauge(eq(HarvestQueueMetrics.PENDING), any(Supplier.class),
+                eq(new Tag("config", "id")), eq(new Tag("priority", "high")));
+    }
+
+    @Test
+    void gaugesOfADisabledConfigAreRemovedOnceItsProcessRunHasEnded() throws Exception {
+        CompletableFuture<Integer> processRun = new CompletableFuture<>();
+        stubRuns(CompletableFuture.completedFuture(0));
+        when(processRunner.run(anyString(), any(), any(), any())).thenReturn(processRun);
+        bean.scheduleHarvests();
+        when(flowStore.findEnabledHarvesterConfigsByType(RRV3HarvesterConfig.class)).thenReturn(List.of());
+
+        bean.scheduleHarvests();
+        verify(registry, never()).removeMatching(any());
+
+        processRun.complete(0);
+        bean.scheduleHarvests();
+        assertRemovedGaugesOf("id", "renamed");
+    }
+
+    @Test
+    void gaugesOfADisabledConfigStayWhileItsIngestRunIsGoing() throws Exception {
+        stubRuns(CompletableFuture.completedFuture(0));
+        when(ingestRunner.run(anyString(), any(), any(), any(), any())).thenReturn(new CompletableFuture<>());
+        bean.scheduleHarvests();
+        when(flowStore.findEnabledHarvesterConfigsByType(RRV3HarvesterConfig.class)).thenReturn(List.of());
+
+        bean.scheduleHarvests();
+
+        verify(registry, never()).removeMatching(any());
+    }
+
+    @Test
+    void gaugesMoveToTheNewNameOfARenamedConfig() throws Exception {
+        stubRuns(CompletableFuture.completedFuture(0));
+        bean.scheduleHarvests();
+        RRV3HarvesterConfig renamed = new RRV3HarvesterConfig(ONE_CONFIG.get(0).getId(), 2,
+                HarvesterTestUtil.getRRHarvestConfigContent().withId("renamed"));
+        when(flowStore.findEnabledHarvesterConfigsByType(RRV3HarvesterConfig.class)).thenReturn(List.of(renamed));
+
+        bean.scheduleHarvests();
+
+        assertRemovedGaugesOf("id", "renamed");
+        verify(registry).gauge(eq(HarvestQueueMetrics.PENDING), any(Supplier.class),
+                eq(new Tag("config", "renamed")), eq(new Tag("priority", "high")));
+    }
+
+    private void assertRemovedGaugesOf(String removed, String kept) {
+        ArgumentCaptor<MetricFilter> filter = ArgumentCaptor.forClass(MetricFilter.class);
+        verify(registry).removeMatching(filter.capture());
+        assertThat("gauges of " + removed, filter.getValue().matches(new MetricID(
+                HarvestQueueMetrics.PENDING.getName(), new Tag("config", removed)), null), is(true));
+        assertThat("gauges of " + kept, filter.getValue().matches(new MetricID(
+                HarvestQueueMetrics.PENDING.getName(), new Tag("config", kept)), null), is(false));
     }
 
     private void stubRuns(Future<Integer> run) throws Exception {

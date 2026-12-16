@@ -488,7 +488,7 @@ public class HarvestOperation implements AutoCloseable {
                 .map(Map.Entry::getKey)
                 .toList();
         if (failure != null) {
-            throw new PartialBatchException(failure, completed);
+            throw new PartialBatchException(failure, completed, created.size());
         }
         return completed;
     }

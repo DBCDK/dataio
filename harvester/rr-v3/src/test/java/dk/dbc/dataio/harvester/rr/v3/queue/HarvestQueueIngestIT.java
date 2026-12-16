@@ -29,6 +29,7 @@ import java.util.Deque;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
@@ -38,6 +39,8 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 class HarvestQueueIngestIT {
     private static final DBCPostgreSQLContainer PG = startContainer();
@@ -49,6 +52,7 @@ class HarvestQueueIngestIT {
     private final HarvestQueueRepository repository = new HarvestQueueRepository();
     private final MutableClock clock = new MutableClock(T0);
     private final List<Priority> dequeued = new ArrayList<>();
+    private final HarvestQueueMetrics.Recorder metrics = mock(HarvestQueueMetrics.Recorder.class);
 
     @BeforeAll
     static void migrate() {
@@ -173,6 +177,31 @@ class HarvestQueueIngestIT {
     }
 
     @Test
+    void rowsThatMakeNoRecordPendingAreCountedAsMerged() throws SQLException {
+        ingestAsOtherInstance(Priority.LOW, id("x"));
+        FakeQueue low = new FakeQueue(Priority.LOW, id("x"), id("y"), id("y"), new RecordIdDTO("z", 190002));
+
+        ingest(10, 100).run(sources(low), agencyId -> agencyId == 190002, () -> true);
+
+        verify(metrics).merged(Priority.LOW, 2);
+    }
+
+    @Test
+    void lastCountAndOldestPendingCanBeRead() throws SQLException {
+        ingestAsOtherInstance(Priority.HIGH, id("h1"), id("h2"));
+        HarvestQueueIngest ingest = ingest(10, 100);
+        assertThat("before the first count", ingest.pending(Priority.HIGH).isPresent(), is(false));
+
+        ingest.run(sources(new FakeQueue(Priority.HIGH), new FakeQueue(Priority.LOW)), SKIP_NONE, () -> true);
+
+        assertThat("high pending", ingest.pending(Priority.HIGH).getAsInt(), is(2));
+        assertThat("high oldest", ingest.oldestPending(Priority.HIGH), is(Optional.of(T0)));
+        assertThat("low pending", ingest.pending(Priority.LOW).getAsInt(), is(0));
+        assertThat("low oldest", ingest.oldestPending(Priority.LOW), is(Optional.empty()));
+        assertThat("medium not read", ingest.pending(Priority.MEDIUM).isPresent(), is(false));
+    }
+
+    @Test
     void runStopsBeforeNextDequeueWhenToldTo() throws SQLException {
         FakeQueue low = new FakeQueue(Priority.LOW, id("l1"), id("l2"), id("l3"));
         AtomicInteger checks = new AtomicInteger();
@@ -185,11 +214,11 @@ class HarvestQueueIngestIT {
 
     private HarvestQueueIngest ingest(int batchSize, int pendingLimit) {
         return new HarvestQueueIngest(CONFIG, PG.datasource(), repository,
-                new Settings(batchSize, pendingLimit, RECHECK), clock);
+                new Settings(batchSize, pendingLimit, RECHECK), clock, metrics);
     }
 
     private HarvestQueueIngest ingestWith(DataSource dataSource) {
-        return new HarvestQueueIngest(CONFIG, dataSource, repository, new Settings(10, 100, RECHECK), clock);
+        return new HarvestQueueIngest(CONFIG, dataSource, repository, new Settings(10, 100, RECHECK), clock, metrics);
     }
 
     private void ingestAsOtherInstance(Priority priority, RecordIdDTO... recordIds) throws SQLException {

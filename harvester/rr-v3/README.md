@@ -45,3 +45,35 @@ The ingest and process runs stop before their next batch. A harvest task run is 
 ends with the pod. A batch still running when the pod stops is rolled back when its connection
 closes. Its records stay pending and are fetched again, also those whose jobs it had created.
 That never puts record versions out of order. See `ScheduledHarvestBean`.
+
+## Metrics
+
+In the application registry, `/metrics?scope=application`. The `config` tag is the name of the
+harvester config, so renaming a config starts new series.
+
+| Metric | Type | Tags | What it tells |
+|---|---|---|---|
+| `dataio_harvester_rr_v3_queue_pending` | gauge | config, priority | Pending records, counted up to `INGEST_PENDING_LIMIT`. At the limit it means at least that many. |
+| `dataio_harvester_rr_v3_queue_oldest_age_seconds` | gauge | config, priority | Time since the oldest pending record was ingested. |
+| `dataio_harvester_rr_v3_queue_merged_total` | counter | config, priority | Rows taken from rawrepo that made no record pending, because the record was already pending or the row repeated another in the same batch. |
+| `dataio_harvester_rr_v3_queue_rows_in_flight` | gauge | config, priority | Records the batches of this pod hold locked. |
+| `dataio_harvester_rr_v3_queue_lock_duration_seconds` | timer | config | Duration of the statement that locks a batch's records. |
+| `dataio_harvester_rr_v3_queue_locks_lost_total` | counter | config, after_job | Batches that found their database session gone. `after_job="true"` when a job of the batch was created first. |
+
+Pending and the oldest age come from the database, so every pod shows the same value: take
+`max` over the pods, not `sum`. The other metrics count each pod's own work and are summed.
+
+Pending and the oldest age are read with the count ingest makes for its pending limit, at most
+every `INGEST_RECHECK_INTERVAL`. They are not refreshed while a higher priority keeps ingest busy,
+or while ingest of the config is held back after a failure.
+
+Signs to watch:
+
+- `oldest_age` of priority high above a few minutes: high priority records are waiting.
+- `rows_in_flight` summed over the pods rising together with `lock_duration`: every lock
+  statement steps over the records other batches hold, about 5 µs each, so the rows in flight per
+  config may need a cap.
+- Any increase of `locks_lost{after_job="true"}`: a batch lost its database session after
+  creating a job. That is how often the precondition occurs for a job reaching job-store with an
+  older version of a record after a newer one, see `Fence`. A session lost after the batch's last
+  check is not seen here: the batch's completion fails instead, and its records are fetched again.

@@ -124,8 +124,8 @@ public class RecordFetcher implements Callable<AddiRecord> {
     Map<String, RecordEntryDTO> fetchRecordCollection(RecordIdDTO recordId)
             throws HarvesterInvalidRecordException, HarvesterSourceException {
         try {
-            RecordServiceConnector.Params params = new RecordServiceConnector.Params().withExpand(true);
-            List<RecordEntryDTO> recordDataCollection = recordServiceConnector.getRecordDataCollection(recordId, params);
+            List<RecordEntryDTO> recordDataCollection =
+                    recordServiceConnector.getRecordDataCollection(recordId, getRecordServiceParams(recordId));
             if (recordDataCollection == null || recordDataCollection.isEmpty()) {
                 return Collections.emptyMap();
             }
@@ -135,6 +135,53 @@ public class RecordFetcher implements Callable<AddiRecord> {
         } catch (RecordServiceConnectorException e) {
             throw new HarvesterSourceException("Unable to fetch record for " + recordId.getAgencyId() + ":" + recordId.getBibliographicRecordId() + ". " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Builds the record-service parameters for fetching the record collection of the given record.
+     * <p>
+     * The base is this harvester's default of an expanded collection without authority records, deleted
+     * records included, and {@code useParentAgency} {@code true} for the DBC agency and {@code false} for
+     * any other. {@link PeriodicJobsV3HarvesterConfig.Content#derivedRecordServiceParams()} is applied on top
+     * of that, and each non-null value in the config's {@code recordServiceParams} field then replaces that
+     * one parameter.
+     *
+     * @param recordId ID of the record to fetch
+     * @return parameters for {@link RecordServiceConnector#getRecordDataCollection}
+     */
+    RecordServiceConnector.Params getRecordServiceParams(RecordIdDTO recordId) {
+        final PeriodicJobsV3HarvesterConfig.Content content = config.getContent();
+        final RecordServiceConnector.Params params = new RecordServiceConnector.Params()
+                .withUseParentAgency(isDbcAgency(recordId))
+                .withExcludeAutRecords(true)
+                .withAllowDeleted(true)
+                .withExpand(true);
+        applyRecordServiceParams(params, content.derivedRecordServiceParams());
+        applyRecordServiceParams(params, content.getRecordServiceParams());
+        return params;
+    }
+
+    private static void applyRecordServiceParams(RecordServiceConnector.Params params,
+                                                 PeriodicJobsV3HarvesterConfig.RecordServiceParams values) {
+        if (values == null) {
+            return;
+        }
+        if (values.expand() != null) {
+            params.withExpand(values.expand());
+        }
+        if (values.excludeAutRecords() != null) {
+            params.withExcludeAutRecords(values.excludeAutRecords());
+        }
+        if (values.allowDeleted() != null) {
+            params.withAllowDeleted(values.allowDeleted());
+        }
+        if (values.useParentAgency() != null) {
+            params.withUseParentAgency(values.useParentAgency());
+        }
+    }
+
+    private static boolean isDbcAgency(RecordIdDTO recordId) {
+        return recordId.getAgencyId() == DBC.agency.toInt();
     }
 
     Map<String, RecordEntryDTO> fetchRecordCollectionDataIO(RecordIdDTO recordId,

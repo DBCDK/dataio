@@ -13,7 +13,7 @@ import jakarta.enterprise.concurrent.ManagedExecutorService;
 import java.util.List;
 import java.util.Set;
 
-public class HasCoverHarvestOperation extends RecordsWithoutExpansionHarvestOperation {
+public class HasCoverHarvestOperation extends HarvestOperation {
 
     public HasCoverHarvestOperation(PeriodicJobsHarvesterConfig config, BinaryFileStore binaryFileStore, FileStoreServiceConnector fileStoreServiceConnector, FlowStoreServiceConnector flowStoreServiceConnector, JobStoreServiceConnector jobStoreServiceConnector, WeekResolverConnector weekResolverConnector, FbiInfoConnector fbiInfoConnector, ManagedExecutorService executor) {
         super(config, binaryFileStore, fileStoreServiceConnector, flowStoreServiceConnector, jobStoreServiceConnector, weekResolverConnector, fbiInfoConnector, executor);

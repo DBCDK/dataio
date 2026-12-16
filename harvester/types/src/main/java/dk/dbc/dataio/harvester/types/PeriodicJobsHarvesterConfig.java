@@ -17,7 +17,22 @@ public class PeriodicJobsHarvesterConfig
         extends HarvesterConfig<PeriodicJobsHarvesterConfig.Content>
         implements Serializable {
 
-    public enum HarvesterType {STANDARD, DAILY_PROOFING, SUBJECT_PROOFING, STANDARD_WITH_HOLDINGS, STANDARD_WITHOUT_EXPANSION, HAS_COVER_PAGE}
+    public enum HarvesterType {
+        STANDARD,
+        DAILY_PROOFING,
+        SUBJECT_PROOFING,
+        STANDARD_WITH_HOLDINGS,
+        /**
+         * Harvests like {@link #STANDARD} but fetches each record without authority record expansion,
+         * unless the config sets its own record-service parameters, see
+         * {@link Content#derivedRecordServiceParams()}.
+         * <p>
+         * The value is planned for removal once the configs using it set their record-service parameters
+         * themselves, see docs/adr/0025-choose-record-service-parameters-per-periodic-jobs-config.md.
+         */
+        STANDARD_WITHOUT_EXPANSION,
+        HAS_COVER_PAGE
+    }
 
     // WITH_HOLDINGS = Only records with holdings are returned
     // WITHOUT_HOLDINGS = Only records without holdings on any agency are returned
@@ -52,6 +67,35 @@ public class PeriodicJobsHarvesterConfig
     );
 
     public enum PickupType {HTTP, MAIL, FTP, SFTP, ANY_SINK}
+
+    /**
+     * Holds record-service parameters for fetching a record collection in a periodic jobs harvester.
+     * <p>
+     * A harvester applies these values one parameter at a time on top of its default parameters, first those
+     * from {@link Content#derivedRecordServiceParams()} and then those from the config's
+     * {@code recordServiceParams} field. A non-null component replaces that parameter, and a {@code null}
+     * component keeps the value the parameter already has. The harvester's {@code RecordFetcher} does the
+     * applying, this type only holds the values.
+     *
+     * @param expand            whether authority records are expanded into the record
+     * @param excludeAutRecords whether authority records are left out of the returned collection
+     * @param allowDeleted      whether deleted records are returned
+     * @param useParentAgency   whether a DBC enrichment is merged onto the common record with fields 001, 010,
+     *                          020, 990, 991 and 996 kept from the common record
+     */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record RecordServiceParams(Boolean expand,
+                                      Boolean excludeAutRecords,
+                                      Boolean allowDeleted,
+                                      Boolean useParentAgency) implements Serializable {
+        /**
+         * Fetches the record as stored, with its authority links intact and its authority records
+         * included in the collection.
+         */
+        public static final RecordServiceParams WITHOUT_EXPANSION =
+                new RecordServiceParams(false, false, true, null);
+    }
 
     @JsonCreator
     public PeriodicJobsHarvesterConfig(
@@ -151,6 +195,8 @@ public class PeriodicJobsHarvesterConfig
         private HoldingsFilter holdingsFilter;
 
         private String holdingsSolrUrl;
+
+        private RecordServiceParams recordServiceParams;
 
         public String getName() {
             return name;
@@ -310,6 +356,41 @@ public class PeriodicJobsHarvesterConfig
             return this;
         }
 
+        public RecordServiceParams getRecordServiceParams() {
+            return recordServiceParams;
+        }
+
+        public Content withRecordServiceParams(RecordServiceParams recordServiceParams) {
+            this.recordServiceParams = recordServiceParams;
+            return this;
+        }
+
+        /**
+         * Returns the record-service parameters derived from the harvester type and holdings filter, which
+         * the harvester sends in place of its default parameters.
+         * <p>
+         * {@link HarvesterType#STANDARD_WITHOUT_EXPANSION}, {@link HarvesterType#HAS_COVER_PAGE}, and
+         * {@link HarvesterType#STANDARD_WITH_HOLDINGS} with {@link HoldingsFilter#WITHOUT_OVE}, give
+         * {@link RecordServiceParams#WITHOUT_EXPANSION}. The holdings filter counts only for the harvester type
+         * that applies it. Any other
+         * config gives {@code null}, and the harvester keeps its default parameters. The
+         * {@code recordServiceParams} field is not consulted, the harvester applies it on top.
+         * <p>
+         * The plan to set the field on the configs this derivation matches, and then remove the derivation,
+         * is described in docs/adr/0025-choose-record-service-parameters-per-periodic-jobs-config.md.
+         *
+         * @return the derived record-service parameters, or {@code null} for the harvester's default
+         */
+        public RecordServiceParams derivedRecordServiceParams() {
+            if (harvesterType == HarvesterType.STANDARD_WITHOUT_EXPANSION
+                    || harvesterType == HarvesterType.HAS_COVER_PAGE
+                    || (harvesterType == HarvesterType.STANDARD_WITH_HOLDINGS
+                    && holdingsFilter == HoldingsFilter.WITHOUT_OVE)) {
+                return RecordServiceParams.WITHOUT_EXPANSION;
+            }
+            return null;
+        }
+
         @Override
         public boolean equals(Object o) {
             if (this == o) {
@@ -369,6 +450,10 @@ public class PeriodicJobsHarvesterConfig
                 return false;
             }
 
+            if (!Objects.equals(recordServiceParams, content.recordServiceParams)) {
+                return false;
+            }
+
             return Objects.equals(contact, content.contact);
         }
 
@@ -390,6 +475,7 @@ public class PeriodicJobsHarvesterConfig
             result = 31 * result + (contact != null ? contact.hashCode() : 0);
             result = 31 * result + (holdingsFilter != null ? holdingsFilter.hashCode() : 0);
             result = 31 * result + (holdingsSolrUrl != null ? holdingsSolrUrl.hashCode() : 0);
+            result = 31 * result + (recordServiceParams != null ? recordServiceParams.hashCode() : 0);
             return result;
         }
 
@@ -410,6 +496,7 @@ public class PeriodicJobsHarvesterConfig
                     ", submitterNumber='" + submitterNumber + '\'' +
                     ", harvesterType=" + harvesterType +
                     ", contact='" + contact + '\'' +
+                    ", recordServiceParams=" + recordServiceParams +
                     '}';
         }
     }

@@ -230,4 +230,110 @@ public class RecordFetcherTest {
             throw new IllegalStateException(e);
         }
     }
+
+    @Test
+    void recordServiceParamsDefaultForStandard() {
+        assertThat(paramsFor(new PeriodicJobsHarvesterConfig.Content(), 870970),
+                is(new RecordServiceConnector.Params()
+                        .withUseParentAgency(false)
+                        .withExcludeAutRecords(true)
+                        .withAllowDeleted(true)
+                        .withExpand(true)));
+    }
+
+    @Test
+    void recordServiceParamsDefaultForWithoutHoldings() {
+        final PeriodicJobsHarvesterConfig.Content content = new PeriodicJobsHarvesterConfig.Content()
+                .withHarvesterType(PeriodicJobsHarvesterConfig.HarvesterType.STANDARD_WITH_HOLDINGS)
+                .withHoldingsFilter(PeriodicJobsHarvesterConfig.HoldingsFilter.WITHOUT_HOLDINGS);
+        assertThat(paramsFor(content, 191919),
+                is(new RecordServiceConnector.Params()
+                        .withUseParentAgency(true)
+                        .withExcludeAutRecords(true)
+                        .withAllowDeleted(true)
+                        .withExpand(true)));
+    }
+
+    @Test
+    void recordServiceParamsWithoutExpansionForStandardWithoutExpansion() {
+        final PeriodicJobsHarvesterConfig.Content content = new PeriodicJobsHarvesterConfig.Content()
+                .withHarvesterType(PeriodicJobsHarvesterConfig.HarvesterType.STANDARD_WITHOUT_EXPANSION);
+        assertThat(paramsFor(content, 870970), is(withoutExpansion(false)));
+    }
+
+    @Test
+    void recordServiceParamsWithoutExpansionForHasCoverPage() {
+        final PeriodicJobsHarvesterConfig.Content content = new PeriodicJobsHarvesterConfig.Content()
+                .withHarvesterType(PeriodicJobsHarvesterConfig.HarvesterType.HAS_COVER_PAGE);
+        assertThat(paramsFor(content, 870970), is(withoutExpansion(false)));
+    }
+
+    @Test
+    void recordServiceParamsWithoutExpansionForWithoutOve() {
+        final PeriodicJobsHarvesterConfig.Content content = new PeriodicJobsHarvesterConfig.Content()
+                .withHarvesterType(PeriodicJobsHarvesterConfig.HarvesterType.STANDARD_WITH_HOLDINGS)
+                .withHoldingsFilter(PeriodicJobsHarvesterConfig.HoldingsFilter.WITHOUT_OVE);
+        assertThat(paramsFor(content, 191919), is(withoutExpansion(true)));
+    }
+
+    @Test
+    void recordServiceParamsFromConfigReplaceDefaultPerValue() {
+        final PeriodicJobsHarvesterConfig.Content content = new PeriodicJobsHarvesterConfig.Content()
+                .withRecordServiceParams(new PeriodicJobsHarvesterConfig.RecordServiceParams(null, null, false, null));
+        assertThat(paramsFor(content, 870970), is(new RecordServiceConnector.Params()
+                .withUseParentAgency(false)
+                .withExcludeAutRecords(true)
+                .withAllowDeleted(false)
+                .withExpand(true)));
+    }
+
+    @Test
+    void recordServiceParamsFromConfigReplaceDerivedPerValue() {
+        final PeriodicJobsHarvesterConfig.Content content = new PeriodicJobsHarvesterConfig.Content()
+                .withHarvesterType(PeriodicJobsHarvesterConfig.HarvesterType.STANDARD_WITHOUT_EXPANSION)
+                .withRecordServiceParams(new PeriodicJobsHarvesterConfig.RecordServiceParams(null, null, false, false));
+        assertThat(paramsFor(content, 191919), is(new RecordServiceConnector.Params()
+                .withExpand(false)
+                .withExcludeAutRecords(false)
+                .withAllowDeleted(false)
+                .withUseParentAgency(false)));
+    }
+
+    @Test
+    void recordServiceParamsFromConfigWithoutValuesKeepDerived() {
+        final PeriodicJobsHarvesterConfig.Content content = new PeriodicJobsHarvesterConfig.Content()
+                .withHarvesterType(PeriodicJobsHarvesterConfig.HarvesterType.STANDARD_WITH_HOLDINGS)
+                .withHoldingsFilter(PeriodicJobsHarvesterConfig.HoldingsFilter.WITHOUT_OVE)
+                .withRecordServiceParams(new PeriodicJobsHarvesterConfig.RecordServiceParams(null, null, null, null));
+        assertThat(paramsFor(content, 191919), is(withoutExpansion(true)));
+    }
+
+    @Test
+    void recordServiceParamsFromConfigWithoutExpansionValuesOnStandard() {
+        final PeriodicJobsHarvesterConfig.Content content = new PeriodicJobsHarvesterConfig.Content()
+                .withRecordServiceParams(new PeriodicJobsHarvesterConfig.RecordServiceParams(false, false, true, null));
+        assertThat(paramsFor(content, 191919), is(withoutExpansion(true)));
+        assertThat(paramsFor(content, 870970), is(withoutExpansion(false)));
+    }
+
+    @Test
+    void recordServiceParamsDefaultForWithoutOveOnStandard() {
+        final PeriodicJobsHarvesterConfig.Content content = new PeriodicJobsHarvesterConfig.Content()
+                .withHoldingsFilter(PeriodicJobsHarvesterConfig.HoldingsFilter.WITHOUT_OVE);
+        assertThat(paramsFor(content, 870970), is(paramsFor(new PeriodicJobsHarvesterConfig.Content(), 870970)));
+    }
+
+    private RecordServiceConnector.Params paramsFor(PeriodicJobsHarvesterConfig.Content content, int agencyId) {
+        final RecordIdDTO recordId = new RecordIdDTO("id", agencyId);
+        return new RecordFetcher(recordId, recordServiceConnector, new PeriodicJobsHarvesterConfig(1, 2, content))
+                .getRecordServiceParams(recordId);
+    }
+
+    private static RecordServiceConnector.Params withoutExpansion(boolean useParentAgency) {
+        return new RecordServiceConnector.Params()
+                .withUseParentAgency(useParentAgency)
+                .withExcludeAutRecords(false)
+                .withAllowDeleted(true)
+                .withExpand(false);
+    }
 }

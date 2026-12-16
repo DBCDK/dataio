@@ -5,6 +5,7 @@ import dk.dbc.dataio.commons.types.AddiMetaData;
 import dk.dbc.dataio.commons.types.JobSpecification;
 import dk.dbc.dataio.commons.utils.jobstore.MockedJobStoreServiceConnector;
 import dk.dbc.dataio.filestore.service.connector.MockedFileStoreServiceConnector;
+import dk.dbc.dataio.harvester.rr.v3.queue.Fence;
 import dk.dbc.dataio.harvester.task.TaskRepo;
 import dk.dbc.dataio.harvester.task.entity.HarvestTask;
 import dk.dbc.dataio.harvester.types.HarvesterException;
@@ -55,6 +56,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static dk.dbc.dataio.harvester.rr.v3.HarvesterTestUtil.harvest;
 
 public class HarvestOperationImsTest implements TempFiles {
     public static final MetricRegistry metricRegistry = mock(MetricRegistry.class);
@@ -153,7 +155,7 @@ public class HarvestOperationImsTest implements TempFiles {
         addiMetaDataExpectationsFor775100.add(new AddiMetaData().withBibliographicRecordId(imsRecord.getRecordId().getBibliographicRecordId()).withSubmitterNumber(775100).withFormat("katalog").withCreationDate(Date.from(Instant.parse(imsRecord.getCreated()))).withEnrichmentTrail(imsRecord.getEnrichmentTrail()).withTrackingId(imsRecord.getTrackingId()).withDeleted(false).withLibraryRules(new AddiMetaData.LibraryRules()));
 
         ImsHarvestOperation harvestOperation = newImsHarvestOperation(connector);
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         addiFileVerifier.verify(harvesterDataFileWith710100, addiMetaDataExpectationsFor710100, recordsExpectationsFor710100);
         addiFileVerifier.verify(harvesterDataFileWith737000, addiMetaDataExpectationsFor737000, recordsExpectationsFor737000);
@@ -191,7 +193,7 @@ public class HarvestOperationImsTest implements TempFiles {
         addiMetaDataExpectationsFor775100.add(new AddiMetaData().withBibliographicRecordId(dbcRecord.getRecordId().getBibliographicRecordId()).withSubmitterNumber(775100).withFormat("katalog").withCreationDate(Date.from(Instant.parse(dbcRecord.getCreated()))).withEnrichmentTrail(dbcRecord.getEnrichmentTrail()).withTrackingId(dbcRecord.getTrackingId()).withDeleted(false).withLibraryRules(new AddiMetaData.LibraryRules()));
 
         ImsHarvestOperation harvestOperation = newImsHarvestOperation(rawRepo3Connector);
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         addiFileVerifier.verify(harvesterDataFileWith775100, addiMetaDataExpectationsFor775100, recordsExpectationsFor775100);
         verifyJobSpecification(mockedJobStoreServiceConnector.jobInputStreams.remove().getJobSpecification(), newImsHarvestOperation().getJobSpecificationTemplate(775100));
@@ -207,7 +209,7 @@ public class HarvestOperationImsTest implements TempFiles {
         mockedFileStoreServiceConnector.destinations.add(harvesterDataFileWith775100.toPath());
 
         ImsHarvestOperation harvestOperation = newImsHarvestOperation();
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         addiFileVerifier.verify(harvesterDataFileWith775100, addiMetaDataExpectationsFor775100, recordsExpectationsFor775100);
         assertThat("Number of job created", mockedJobStoreServiceConnector.jobInputStreams.size(), is(0));
@@ -240,7 +242,7 @@ public class HarvestOperationImsTest implements TempFiles {
 
         // Execute test section
         ImsHarvestOperation harvestOperation = newImsHarvestOperation(connector);
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         addiFileVerifier.verify(harvesterDataFileWith710100, addiMetaDataExpectationsFor710100, recordsExpectationsFor710100);
         verifyJobSpecification(mockedJobStoreServiceConnector.jobInputStreams.remove().getJobSpecification(), harvestOperation.getJobSpecificationTemplate(710100));
@@ -273,7 +275,7 @@ public class HarvestOperationImsTest implements TempFiles {
 
         // Execute test section
         ImsHarvestOperation harvestOperation = newImsHarvestOperation(connector);
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         addiFileVerifier.verify(harvesterDataFileWith710100, addiMetaDataExpectationsFor710100, recordsExpectationsFor710100);
         verifyJobSpecification(mockedJobStoreServiceConnector.jobInputStreams.remove().getJobSpecification(), newImsHarvestOperation().getJobSpecificationTemplate(710100));
@@ -307,7 +309,7 @@ public class HarvestOperationImsTest implements TempFiles {
 
         // Execute test section
         ImsHarvestOperation harvestOperation = newImsHarvestOperation(connector);
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         addiFileVerifier.verify(harvesterDataFileWith710100, addiMetaDataExpectationsFor710100, recordsExpectationsFor710100);
         verifyJobSpecification(mockedJobStoreServiceConnector.jobInputStreams.remove().getJobSpecification(), newImsHarvestOperation().getJobSpecificationTemplate(710100));
@@ -345,7 +347,7 @@ public class HarvestOperationImsTest implements TempFiles {
 
         // Execute test section
         ImsHarvestOperation harvestOperation = newImsHarvestOperation(connector);
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         addiFileVerifier.verify(harvesterDataFileWith710100, addiMetaDataExpectationsFor710100, recordsExpectationsFor710100);
         verifyJobSpecification(mockedJobStoreServiceConnector.jobInputStreams.remove().getJobSpecification(), harvestOperation.getJobSpecificationTemplate(710100));
@@ -381,7 +383,7 @@ public class HarvestOperationImsTest implements TempFiles {
 
         // Execute test section
         ImsHarvestOperation harvestOperation = newImsHarvestOperation(connector);
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         addiFileVerifier.verify(harvesterDataFileWith710100, addiMetaDataExpectationsFor710100, recordsExpectationsFor710100);
         verifyJobSpecification(mockedJobStoreServiceConnector.jobInputStreams.remove().getJobSpecification(), harvestOperation.getJobSpecificationTemplate(710100));
@@ -418,7 +420,7 @@ public class HarvestOperationImsTest implements TempFiles {
         RawRepo3Connector connector = HarvestOperationTest.rawRepo3Connector(imsRecord.getRecordId());
         // Execute test section
         ImsHarvestOperation harvestOperation = newImsHarvestOperation(connector);
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         addiFileVerifier.verify(harvesterDataFileWith710100, addiMetaDataExpectationsFor710100, recordsExpectationsFor710100);
         verifyJobSpecification(mockedJobStoreServiceConnector.jobInputStreams.remove().getJobSpecification(), harvestOperation.getJobSpecificationTemplate(710100));
@@ -434,7 +436,7 @@ public class HarvestOperationImsTest implements TempFiles {
         RRV3HarvesterConfig config = HarvesterTestUtil.getRRHarvesterConfig();
         config.getContent().withConsumerId(CONSUMER_ID).withFormat("katalog").withIncludeRelations(true).withHarvesterType(RRV3HarvesterConfig.HarvesterType.IMS);
         try {
-            return new ImsHarvestOperation("test:0", config, harvesterJobBuilderFactory, newTaskRepo(), vipCoreConnection, rawRepo3Connector, holdingsItemsConnector, rawRepoRecordServiceConnector, metricRegistry);
+            return new ImsHarvestOperation("test:0", config, harvesterJobBuilderFactory, newTaskRepo(), vipCoreConnection, rawRepo3Connector, holdingsItemsConnector, rawRepoRecordServiceConnector, metricRegistry, Fence.NONE);
         } catch (QueueException | SQLException | ConfigurationException e) {
             throw new IllegalStateException(e);
         }

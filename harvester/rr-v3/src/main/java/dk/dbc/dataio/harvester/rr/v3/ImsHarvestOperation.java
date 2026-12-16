@@ -3,6 +3,7 @@ package dk.dbc.dataio.harvester.rr.v3;
 import dk.dbc.dataio.commons.types.AddiMetaData;
 import dk.dbc.dataio.commons.types.Diagnostic;
 import dk.dbc.dataio.commons.utils.lang.Require;
+import dk.dbc.dataio.harvester.rr.v3.queue.Fence;
 import dk.dbc.dataio.harvester.task.TaskRepo;
 import dk.dbc.dataio.harvester.types.HarvesterException;
 import dk.dbc.dataio.harvester.types.HarvesterSourceException;
@@ -42,19 +43,21 @@ public class ImsHarvestOperation extends HarvestOperation {
     private final HoldingsItemsConnector holdingsItemsConnector;
     private final Set<Integer> imsLibraries;
 
-    public ImsHarvestOperation(String workerKey, RRV3HarvesterConfig config, HarvesterJobBuilderFactory harvesterJobBuilderFactory,
-                               TaskRepo taskRepo, VipCoreLibraryRulesConnector vipCoreLibraryRulesConnector, MetricRegistry metricRegistry)
+    public ImsHarvestOperation(String consumerId, RRV3HarvesterConfig config, HarvesterJobBuilderFactory harvesterJobBuilderFactory,
+                               TaskRepo taskRepo, VipCoreLibraryRulesConnector vipCoreLibraryRulesConnector, MetricRegistry metricRegistry,
+                               Fence fence)
             throws QueueException, SQLException, ConfigurationException {
 
-        this(workerKey, config, harvesterJobBuilderFactory, taskRepo,
-                new VipCoreConnection(vipCoreLibraryRulesConnector), null, null, null, metricRegistry);
+        this(consumerId, config, harvesterJobBuilderFactory, taskRepo,
+                new VipCoreConnection(vipCoreLibraryRulesConnector), null, null, null, metricRegistry, fence);
     }
 
-    ImsHarvestOperation(String workerKey, RRV3HarvesterConfig config, HarvesterJobBuilderFactory harvesterJobBuilderFactory, TaskRepo taskRepo,
+    ImsHarvestOperation(String consumerId, RRV3HarvesterConfig config, HarvesterJobBuilderFactory harvesterJobBuilderFactory, TaskRepo taskRepo,
                         VipCoreConnection vipCoreConnection, RawRepo3Connector rawRepoConnector,
                         HoldingsItemsConnector holdingsItemsConnector, RecordServiceConnector recordServiceConnector,
-                        MetricRegistry metricRegistry) throws QueueException, SQLException, ConfigurationException {
-        super(workerKey, config, harvesterJobBuilderFactory, taskRepo, vipCoreConnection, rawRepoConnector, recordServiceConnector, metricRegistry);
+                        MetricRegistry metricRegistry, Fence fence) throws QueueException, SQLException, ConfigurationException {
+        super(consumerId, config, harvesterJobBuilderFactory, taskRepo, vipCoreConnection, rawRepoConnector, recordServiceConnector,
+                metricRegistry, fence);
         this.holdingsItemsConnector = holdingsItemsConnector != null ? holdingsItemsConnector : getHoldingsItemsConnector(config);
         this.imsLibraries = vipCoreConnection.getFbsImsLibraries();
     }

@@ -4,6 +4,7 @@ import dk.dbc.dataio.bfs.api.BinaryFileStore;
 import dk.dbc.dataio.commons.types.JobSpecification;
 import dk.dbc.dataio.commons.utils.jobstore.JobStoreServiceConnector;
 import dk.dbc.dataio.filestore.service.connector.FileStoreServiceConnector;
+import dk.dbc.dataio.harvester.rr.v3.queue.Fence;
 import dk.dbc.dataio.harvester.types.HarvesterException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -20,25 +21,25 @@ public class HarvesterJobBuilderFactoryTest {
     @Test
     public void newHarvesterJobBuilder_binaryFileStoreArgIsNull_throws() {
         HarvesterJobBuilderFactory harvesterJobBuilderFactory = new HarvesterJobBuilderFactory(null, fileStoreServiceConnector, jobStoreServiceConnector);
-        Assertions.assertThrows(NullPointerException.class, () -> harvesterJobBuilderFactory.newHarvesterJobBuilder(jobSpecificationTemplate));
+        Assertions.assertThrows(NullPointerException.class, () -> harvesterJobBuilderFactory.newHarvesterJobBuilder(jobSpecificationTemplate, Fence.NONE));
     }
 
     @Test
     public void newHarvesterJobBuilder_fileStoreServiceConnectorArgIsNull_throws() throws HarvesterException {
         HarvesterJobBuilderFactory harvesterJobBuilderFactory = new HarvesterJobBuilderFactory(binaryFileStore, null, jobStoreServiceConnector);
-        Assertions.assertThrows(NullPointerException.class, () -> harvesterJobBuilderFactory.newHarvesterJobBuilder(jobSpecificationTemplate));
+        Assertions.assertThrows(NullPointerException.class, () -> harvesterJobBuilderFactory.newHarvesterJobBuilder(jobSpecificationTemplate, Fence.NONE));
     }
 
     @Test
     public void newHarvesterJobBuilder_jobStoreServiceConnectorArgIsNull_throws() throws HarvesterException {
         HarvesterJobBuilderFactory harvesterJobBuilderFactory = new HarvesterJobBuilderFactory(binaryFileStore, fileStoreServiceConnector, null);
-        Assertions.assertThrows(NullPointerException.class, () -> harvesterJobBuilderFactory.newHarvesterJobBuilder(jobSpecificationTemplate));
+        Assertions.assertThrows(NullPointerException.class, () -> harvesterJobBuilderFactory.newHarvesterJobBuilder(jobSpecificationTemplate, Fence.NONE));
     }
 
     @Test
     public void newHarvesterJobBuilder_jobSpecificationArgIsNull_throws() throws HarvesterException {
         HarvesterJobBuilderFactory harvesterJobBuilderFactory = new HarvesterJobBuilderFactory(binaryFileStore, fileStoreServiceConnector, jobStoreServiceConnector);
-        Assertions.assertThrows(NullPointerException.class, () -> harvesterJobBuilderFactory.newHarvesterJobBuilder(null));
+        Assertions.assertThrows(NullPointerException.class, () -> harvesterJobBuilderFactory.newHarvesterJobBuilder(null, Fence.NONE));
     }
 
     private JobSpecification getJobSpecificationTemplate() {

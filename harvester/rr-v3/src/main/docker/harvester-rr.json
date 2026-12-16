@@ -9,6 +9,9 @@
       "url": "${RAWREPO_HARVESTER_TASKS_DB_URL}",
       "xa": true
     },
+    "jdbc/dataio/harvester/local-queue": {
+      "url": "${RAWREPO_HARVESTER_TASKS_DB_URL}"
+    },
     "jdbc/dataio/rawrepo-test": {
       "url": "${RAWREPO_TEST_DB_URL}"
     },

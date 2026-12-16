@@ -7,6 +7,7 @@ import dk.dbc.dataio.commons.types.Diagnostic;
 import dk.dbc.dataio.commons.types.JobSpecification;
 import dk.dbc.dataio.commons.utils.jobstore.MockedJobStoreServiceConnector;
 import dk.dbc.dataio.filestore.service.connector.MockedFileStoreServiceConnector;
+import dk.dbc.dataio.harvester.rr.v3.queue.Fence;
 import dk.dbc.dataio.harvester.task.TaskRepo;
 import dk.dbc.dataio.harvester.task.entity.HarvestTask;
 import dk.dbc.dataio.harvester.types.HarvesterException;
@@ -53,6 +54,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static dk.dbc.dataio.harvester.rr.v3.HarvesterTestUtil.harvest;
 
 public class HarvestOperationFbsTest {
     public static final MetricRegistry metricRegistry = mock(MetricRegistry.class);
@@ -129,7 +131,7 @@ public class HarvestOperationFbsTest {
         recordsAddiMetaDataExpectations.add(new AddiMetaData().withBibliographicRecordId(THIRD_RECORD.getRecordId().getBibliographicRecordId()).withSubmitterNumber(THIRD_RECORD.getRecordId().getAgencyId()).withFormat("format").withCreationDate(Date.from(Instant.parse(THIRD_RECORD.getCreated()))).withDeleted(false).withLibraryRules(new AddiMetaData.LibraryRules()));
 
         HarvestOperation harvestOperation = newHarvestOperation();
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         verifyHarvesterDataFiles();
         verifyJobSpecifications();
@@ -141,7 +143,7 @@ public class HarvestOperationFbsTest {
                 .thenThrow(new RecordServiceConnectorNoContentStatusCodeException("No Content"));
 
         HarvestOperation harvestOperation = newHarvestOperation();
-        harvestOperation.execute();
+        harvest(harvestOperation);
 
         assertThat("No datafile created", Files.size(harvesterDataFile.toPath()), is(0L));
         assertThat("No job created", mockedJobStoreServiceConnector.jobInputStreams.size(), is(0));
@@ -173,7 +175,7 @@ public class HarvestOperationFbsTest {
         recordsAddiMetaDataExpectations.add(new AddiMetaData().withBibliographicRecordId(THIRD_RECORD.getRecordId().getBibliographicRecordId()).withSubmitterNumber(THIRD_RECORD.getRecordId().getAgencyId()).withFormat("format").withCreationDate(Date.from(Instant.parse(THIRD_RECORD.getCreated()))).withDeleted(false).withLibraryRules(new AddiMetaData.LibraryRules()));
 
         HarvestOperation harvestOperation = newHarvestOperation();
-        harvestOperation.execute();
+        harvest(harvestOperation);
         harvestOperation.close();
         verifyHarvesterDataFiles();
         verifyJobSpecifications();
@@ -207,7 +209,7 @@ public class HarvestOperationFbsTest {
         RRV3HarvesterConfig config = HarvesterTestUtil.getRRHarvesterConfig();
         config.getContent().withFormat("format").withConsumerId(CONSUMER_ID);
         try {
-            return new HarvestOperation("test:0", config, harvesterJobBuilderFactory, newTaskRepo(), VIP_CORE_CONNECTION, rawRepo3Connector, RAW_REPO_RECORD_SERVICE_CONNECTOR, metricRegistry);
+            return new HarvestOperation("test:0", config, harvesterJobBuilderFactory, newTaskRepo(), VIP_CORE_CONNECTION, rawRepo3Connector, RAW_REPO_RECORD_SERVICE_CONNECTOR, metricRegistry, Fence.NONE);
         } catch (QueueException | SQLException | ConfigurationException e) {
             throw new IllegalStateException(e);
         }

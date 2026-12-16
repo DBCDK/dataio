@@ -1,6 +1,7 @@
 package dk.dbc.dataio.harvester.rr.v3;
 
 import dk.dbc.dataio.commons.types.AddiMetaData;
+import dk.dbc.dataio.harvester.rr.v3.queue.Fence;
 import dk.dbc.dataio.harvester.task.TaskRepo;
 import dk.dbc.dataio.harvester.types.HarvesterException;
 import dk.dbc.dataio.harvester.types.RRV3HarvesterConfig;
@@ -24,18 +25,21 @@ public class WorldCatHarvestOperation extends HarvestOperation {
 
     private final OcnRepo ocnRepo;
 
-    public WorldCatHarvestOperation(String workerKey, RRV3HarvesterConfig config, HarvesterJobBuilderFactory harvesterJobBuilderFactory,
-                                    TaskRepo taskRepo, VipCoreLibraryRulesConnector vipCoreLibraryRulesConnector, OcnRepo ocnRepo, MetricRegistry metricRegistry)
+    public WorldCatHarvestOperation(String consumerId, RRV3HarvesterConfig config, HarvesterJobBuilderFactory harvesterJobBuilderFactory,
+                                    TaskRepo taskRepo, VipCoreLibraryRulesConnector vipCoreLibraryRulesConnector, OcnRepo ocnRepo, MetricRegistry metricRegistry,
+                                    Fence fence)
             throws SQLException, QueueException, ConfigurationException {
-        this(workerKey, config, harvesterJobBuilderFactory, taskRepo,
-                new VipCoreConnection(vipCoreLibraryRulesConnector), null, ocnRepo, null, metricRegistry);
+        this(consumerId, config, harvesterJobBuilderFactory, taskRepo,
+                new VipCoreConnection(vipCoreLibraryRulesConnector), null, ocnRepo, null, metricRegistry, fence);
     }
 
-    WorldCatHarvestOperation(String workerKey, RRV3HarvesterConfig config, HarvesterJobBuilderFactory harvesterJobBuilderFactory, TaskRepo taskRepo,
+    WorldCatHarvestOperation(String consumerId, RRV3HarvesterConfig config, HarvesterJobBuilderFactory harvesterJobBuilderFactory, TaskRepo taskRepo,
                              VipCoreConnection vipCoreConnection, RawRepo3Connector rawRepoConnector,
-                             OcnRepo ocnRepo, RecordServiceConnector recordServiceConnector, MetricRegistry metricRegistry)
+                             OcnRepo ocnRepo, RecordServiceConnector recordServiceConnector, MetricRegistry metricRegistry,
+                             Fence fence)
             throws SQLException, QueueException, ConfigurationException {
-        super(workerKey, config, harvesterJobBuilderFactory, taskRepo, vipCoreConnection, rawRepoConnector, recordServiceConnector, metricRegistry);
+        super(consumerId, config, harvesterJobBuilderFactory, taskRepo, vipCoreConnection, rawRepoConnector, recordServiceConnector,
+                metricRegistry, fence);
         this.ocnRepo = ocnRepo;
     }
 
